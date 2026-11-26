@@ -36,6 +36,7 @@
  *
  * @module @local/dsh-plugin-delegate-io
  */
+import { randomUUID } from 'node:crypto';
 import { resolve as resolvePath } from 'node:path';
 import z from '@deepseek-ai/schemastery';
 
@@ -120,6 +121,7 @@ export const Config = z.object({
 	thinkMaxContextTokens: z.number().default(0).volatile().description('Compact this worker past this many tokens; 0 is unlimited.'),
 	thinkMaxTurns: z.number().step(1).min(0).default(2).volatile().description('Clarification rounds the thinking worker may ask its caller for before it must decide.'),
 	thinkEscalateAfter: z.number().step(1).min(0).default(2).volatile().description('Consecutive failures of one tool after which the result tells the main agent that delegate_think is available. 0 disables the hint.'),
+	thinkPostSummary: z.boolean().default(true).volatile().description('Append one telemetry line about the current turn (steps, delegated calls, failures, elapsed time, repeated arguments) to every post-tool step, so the main agent decides itself whether to escalate. Requires thinkEnabled.'),
 	subagentProvider: z.string().default('spawn').volatile().description('Registered subagent backend that hosts the workers.'),
 	requestTimeoutMs: z.number().default(900000).volatile().description('How long one delegated call may wait for its worker.'),
 	fallbackToDirect: z.boolean().default(true).volatile().description('Run the tool in the main agent when its worker fails.'),
@@ -200,6 +202,139 @@ function isWorkerNotice(state, message) {
 }
 
 /**
+ * Whether one pending message was written by the user.
+ *
+ * This is the only reliable marker that a new turn started: the loop asks for a
+ * step both on fresh user input and after every tool result, and the telemetry
+ * counter must reset on the former and advance on the latter. `source.kind` is
+ * the field the inbox carries; `role: 'user'` without a source is the fallback
+ * for a harness build that omits it.
+ *
+ * @param {any} message Pending inbox message.
+ * @returns {boolean} True when the message is the user's own input.
+ */
+export function isUserMessage(message) {
+	if (message === null || typeof message !== 'object') return false;
+	if (message.source?.kind === 'user') return true;
+	return message.role === 'user' && message.source === undefined;
+}
+
+/**
+ * Whether the post-step telemetry line may be shown for this root.
+ *
+ * Both switches speak about the same subject: the line exists to let the model
+ * decide on `delegate_think`. A line shown while the thinker is off would
+ * suggest an unavailable tool — the failure D16 fixed for the escalate hint.
+ * The gate is a property of the line, so the pure `filterPreStep` owns it.
+ *
+ * @param {{ tools?: Map<string, any> }} state Root-agent state.
+ * @returns {boolean} True when the summary is switched on.
+ */
+export function telemetryEnabled(state) {
+	return state.summaryEnabled === true && state.thinkEnabled === true;
+}
+
+/** Largest body kept inside the telemetry line before it is cut. */
+const TELEMETRY_MAX_CHARS = 120;
+
+/**
+ * The bare text of one tool call, cut to the telemetry budget.
+ *
+ * @param {any} args The tool arguments.
+ * @returns {string} Trimmed text, or an empty string.
+ */
+function telemetryText(args) {
+	if (typeof args === 'string') return args.trim().slice(0, TELEMETRY_MAX_CHARS);
+	if (args === null || typeof args !== 'object') return '';
+	const text = Object.values(args)
+		.filter((value) => typeof value === 'string')
+		.join(' ')
+		.replace(/\s+/g, ' ')
+		.trim();
+	return text.slice(0, TELEMETRY_MAX_CHARS);
+}
+
+/**
+ * Reset the per-turn telemetry counters and stamp the turn's start.
+ *
+ * @param {{ turn: { startedAt: number, steps: number, calls: number, failures: number, repeats: number, lastKey: string, lastResultAt: number } }} state Root-agent state.
+ * @param {number} now The clock reading for the new turn.
+ */
+function resetTurn(state, now) {
+	state.turn = { startedAt: now, steps: 0, calls: 0, failures: 0, repeats: 0, lastKey: '', lastResultAt: 0 };
+}
+
+/**
+ * Record one delegated call in the current turn's telemetry.
+ *
+ * A repeat is the same tool called with the same arguments as the previous
+ * delegated call — the "going round in circles" signal the model cannot see
+ * from a single tool result. It is kept apart from the call count on purpose:
+ * twelve different reads are work, the same read twelve times is a dead end.
+ *
+ * @param {any} state Root-agent state.
+ * @param {string} toolName The tool that was called.
+ * @param {any} args The tool arguments.
+ * @param {boolean} failed Whether the call failed.
+ * @param {number} now The clock reading, used to notice a turn that has no user message to open it.
+ */
+function noteTurnCall(state, toolName, args, failed, now) {
+	const turn = state.turn;
+	if (turn.startedAt === 0) turn.startedAt = now;
+	turn.calls += 1;
+	if (failed === true) turn.failures += 1;
+	turn.lastResultAt = now;
+	const key = `${toolName}\u0000${telemetryText(args)}`;
+	if (turn.lastKey !== '' && turn.lastKey === key) turn.repeats += 1;
+	turn.lastKey = key;
+}
+
+/**
+ * The telemetry line describing the current turn, or an empty string.
+ *
+ * The line states facts only: it never says "this is long enough" and never
+ * names `delegate_think` as the required next step. Deciding whether to
+ * escalate is the main agent's job (D14), and a threshold baked in here would
+ * make that decision for it — the very thing D26 rejected. A zero failure count
+ * is kept because "not failing right now" is as informative as failing.
+ *
+ * @param {{ turn: { startedAt: number, steps: number, calls: number, failures: number, repeats: number, lastKey: string, lastResultAt: number } }} state Root-agent state.
+ * @param {number} now The clock reading.
+ * @returns {string} The line, or an empty string when nothing has happened yet.
+ */
+export function turnTelemetry(state, now) {
+	const turn = state?.turn;
+	if (turn === undefined || turn.startedAt === 0) return '';
+	const seconds = Math.max(0, Math.round((now - turn.startedAt) / 1000));
+	const elapsed = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+	const parts = [`post-step ${turn.steps}`, `${turn.calls} delegated call${turn.calls === 1 ? '' : 's'}`, `${turn.failures} failure${turn.failures === 1 ? '' : 's'}`, `turn ${elapsed}`];
+	if (turn.repeats > 0) parts.push(`${turn.repeats} repeat${turn.repeats === 1 ? '' : 's'} of the same arguments`);
+	return `[delegate-io: ${parts.join(' · ')}]`;
+}
+
+/**
+ * Wrap one telemetry line as an inbox message the loop may claim in a step.
+ *
+ * It is a separate source kind rather than a user message: the main agent must
+ * not mistake plugin telemetry for something the user typed, and a later step
+ * must not count it as new user input.
+ *
+ * The `id` is not decoration. The message is appended to the session as a
+ * `user/message` surface event, and the Host's session log validates every such
+ * event on append and on restore: a message without a non-empty `id` is
+ * rejected with "lacks an identified message", which failed the write and left
+ * the whole session unloadable (D27). Every other identified message in the
+ * system is minted by `createUserMessage`, which fills `id` itself; a plugin
+ * that builds a message by hand owes the same identity.
+ *
+ * @param {string} text The telemetry line.
+ * @returns {{ id: string, role: string, source: { kind: string }, content: { type: string, text: string }[] }} The message.
+ */
+export function telemetryMessage(text) {
+	return { id: randomUUID(), role: 'user', source: { kind: 'delegate-io-telemetry' }, content: [{ type: 'text', text }] };
+}
+
+/**
  * Drop this root's worker settlement notices from one proposed step batch.
  *
  * A batch can consist only of notices: the worker settled between two steps of
@@ -219,23 +354,83 @@ export function withoutWorkerNotices(state, messages) {
 }
 
 /**
- * Apply the settlement-notice filter to one proposed step decision.
+ * Apply the settlement-notice filter and the turn telemetry to one step.
  *
- * Ordinary messages and other decisions pass through untouched. A batch that
- * held only notices becomes an empty `enter` batch, never a refusal: the loop
- * then runs the next step of the running turn with no new input, which is the
- * post-tool step in which the model answers the user.
+ * Two jobs, in this order:
  *
- * @param {{ workers: Map<string, { childId?: string }> } | undefined} state Root-agent state.
+ * 1. Worker settlement notices are dropped (they repeat the tool result).
+ * 2. On a post-step — a step with no new user message — one telemetry line
+ *    about the turn so far is appended, its numbers coming from the counters
+ *    those notices and delegated calls feed. That line is the whole point of
+ *    D26: the model decides for itself whether to escalate, and it can only
+ *    decide well if it can see that this is step 7 with 12 calls and 3 repeats.
+ *    The line never recommends anything, so it cannot decide for the model.
+ *
+ * A batch that held only notices still becomes an `enter` batch — with the
+ * telemetry line in it, never a refusal: the loop then runs the next step of
+ * the running turn with no new input. A failure while building the line is
+ * logged and the batch is handed over without it; a missing summary must never
+ * silence the turn.
+ *
+ * @param {{ workers: Map<string, any>, turn: any, agent?: any }} | undefined} state Root-agent state.
  * @param {{ kind: string, messages?: any[] }} decision Decision from the pre-step waterfall.
- * @returns {any} The same decision, or the enter decision without notices.
+ * @param {number} [now] Clock reading, injectable for tests.
+ * @returns {any} The same decision, or the enter decision with the batch rebuilt.
  */
-export function filterPreStep(state, decision) {
+export function filterPreStep(state, decision, now = Date.now()) {
 	if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision;
-	if (state === undefined || state.workers.size === 0) return decision;
+	// Notice filtering is unconditional: it is the fix for the silent turn and
+	// must keep working for a root this plugin has never tracked.
 	const kept = withoutWorkerNotices(state, decision.messages);
-	if (kept.length === decision.messages.length) return decision;
-	return { ...decision, messages: kept };
+	const changed = kept.length !== decision.messages.length;
+	// Telemetry is ours alone and needs the counters a tracked root keeps.
+	if (state === undefined || state.turn === undefined) {
+		return changed ? { ...decision, messages: kept } : decision;
+	}
+	// A user message opens a turn: the counters start over here, before the
+	// model has done anything, so the first step of a turn never carries a
+	// summary of the previous one.
+	const opensTurn = kept.some((message) => isUserMessage(message));
+	if (opensTurn) resetTurn(state, now);
+	else state.turn.steps += 1;
+	let line = '';
+	if (!opensTurn && telemetryEnabled(state)) {
+		try {
+			line = turnTelemetry(state, now);
+		} catch (error) {
+			line = '';
+			state.agent?.ctx?.logger?.warn?.('delegate-io: building the turn telemetry failed: %o', error);
+		}
+	}
+	if (line === '') return changed ? { ...decision, messages: kept } : decision;
+	return { ...decision, messages: [...kept, telemetryMessage(line)] };
+}
+
+/**
+ * Resolve the root-agent state a step decision belongs to, defensively.
+ *
+ * The Host owns the shape of the `agent/pre-step` payload, and it is not
+ * `{ agent }`: a build without that field made the earlier hook throw on
+ * every step and took the whole turn down. So the payload is probed, not
+ * assumed. A step that cannot be attributed to exactly one tracked root gets
+ * `undefined`, which keeps notice filtering off for it and the telemetry line
+ * out of it — never attached to the wrong root, never a crash.
+ *
+ * @param {Map<string, any>} roots Tracked root agents.
+ * @param {any} payload The Host event payload.
+ * @returns {any} The matching root state, or undefined when ambiguous.
+ */
+export function stateForStep(roots, payload) {
+	if (roots === undefined || typeof roots?.get !== 'function') return undefined;
+	const id = payload?.agent?.id ?? payload?.agentId ?? payload?.id;
+	if (typeof id === 'string') {
+		const exact = roots.get(id);
+		if (exact !== undefined) return exact;
+	}
+	// No usable id: attribute the step only when there is a single root, so a
+	// multi-root host can never have its telemetry crossed between agents.
+	if (roots.size === 1) return [...roots.values()][0];
+	return undefined;
 }
 
 /** Trimmed text of one configuration value. */
@@ -446,6 +641,11 @@ export function apply(ctx, config) {
 	function thinkEscalateAfter() {
 		const value = Number(valueOf(config?.thinkEscalateAfter, 2));
 		return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 2;
+	}
+
+	/** Whether the post-step telemetry line is appended. */
+	function thinkPostSummary() {
+		return valueOf(config?.thinkPostSummary, true) !== false;
 	}
 
 	/**
@@ -912,17 +1112,22 @@ export function apply(ctx, config) {
 		let activation;
 		let turnSettled = false;
 		try {
+			// The activation spec is flat: `parent`, `prompt`, `cwd` and
+			// `agentOptions` sit next to `provider`/`delivery`, not inside a
+			// `request` bag. A nested bag left `spec.parent` undefined, and the
+			// service threw on `spec.parent.id` before any child existed, so
+			// every delegated call fell back (lastError "Cannot read properties
+			// of undefined (reading 'id')"). `request` is an internal rest
+			// object the manager builds for external backends, never an input.
 			activation = await ctx.subagents.startActivation({
 				provider: subagentProvider(),
 				label: `delegate-io ${definition.label}`,
 				delivery: 'caller',
 				signal,
-				request: {
-					parent: root,
-					prompt: [{ type: 'text', text: prompt }],
-					...(cwd === undefined ? {} : { cwd }),
-					...(options === undefined ? {} : { agentOptions: options }),
-				},
+				parent: root,
+				prompt: [{ type: 'text', text: prompt }],
+				...(cwd === undefined ? {} : { cwd }),
+				...(options === undefined ? {} : { agentOptions: options }),
 			});
 			worker.childId = activation.childId;
 			worker.environment = environmentOf(root);
@@ -1476,15 +1681,30 @@ export function apply(ctx, config) {
 	 * @param count - consecutive failures of that tool.
 	 * @param state - the root agent's delegation state; omitted on the path that
 	 *   has no worker failures to count (see `overallFailureHint`).
+	 * @param args - the call's own arguments, handed to the renderer untouched.
 	 * @returns The result, extended with the hint when a trigger fires.
 	 */
-	function hintResult(value, real, toolName, count, state) {
+	function hintResult(value, real, toolName, count, state, args) {
 		if (thinkEscalateAfter() === 0) return value;
 		const sameTool = count >= thinkEscalateAfter();
 		const overall = overallFailureHint(state);
 		if (sameTool !== true && overall === '') return value;
 		if (value === null || typeof value !== 'object') return value;
-		const blocks = real.output?.render?.(undefined, value);
+		// The renderer belongs to the tool, and several real tools dereference
+		// `args.file_path` in it (`read` does through `parseReadArgs`, `write`
+		// and `edit` in `presentCall`). Rendering with `undefined` threw
+		// "Cannot read properties of undefined (reading 'file_path')", and the
+		// hint rides the fallback result too, so a single failed delegation
+		// turned every later call of that tool into an error: the recovered
+		// result was destroyed on the way out. The hint may never cost the
+		// caller its result, so a renderer that cannot run leaves it untouched.
+		let blocks;
+		try {
+			blocks = real.output?.render?.(args, value);
+		} catch (error) {
+			ctx.logger?.warn?.('delegate-io: rendering the %s result for the escalate hint failed: %o', toolName, error);
+			return value;
+		}
 		if (!Array.isArray(blocks)) return value;
 		const body = blocks
 			.filter((block) => block?.type === 'text' && typeof block.text === 'string')
@@ -1548,7 +1768,26 @@ export function apply(ctx, config) {
 	// correct: the loop then continues the running turn with no new input, so
 	// the model still answers after its tool calls. Rejecting the step here
 	// closed the turn as `blocked` before any request and left the chat silent.
-	ctx.on('agent/pre-step', async (payload, next) => filterPreStep(roots.get(payload.agent.id), await next()));
+	// The switches are read on every step, not captured at mount: the settings
+	// form must take effect in a running session (invariant 3, D2).
+	// The event's payload shape is the Host's to choose, and guessing it wrong
+	// crashed every step: the hook read `payload.agent.id` and the deployed
+	// build does not carry `agent`, so the whole turn died before a request
+	// (lastError "Cannot read properties of undefined (reading 'id')"). The
+	// hook therefore resolves the root defensively and never dereferences a
+	// field it has not seen. With one tracked root — the normal case — the
+	// notice filter and telemetry are unambiguous; with several, the only
+	// decision that needs the identity is the telemetry line, which is left out
+	// rather than attached to the wrong root.
+	ctx.on('agent/pre-step', async (payload, next) => {
+		const decision = await next();
+		const state = stateForStep(roots, payload);
+		if (state !== undefined) {
+			state.summaryEnabled = thinkPostSummary();
+			state.thinkEnabled = routeFor('think').enabled === true;
+		}
+		return filterPreStep(state, decision);
+	});
 
 	/** Register the scoped tool clones that route one task type through its worker. */
 	function mount(state, task) {
@@ -1596,9 +1835,10 @@ export function apply(ctx, config) {
 						// would keep nagging long after the problem was solved.
 						state.failures = 0;
 						noteOutcome(state, toolName, false);
+						noteTurnCall(state, toolName, args, false, Date.now());
 						// The hint still rides a successful result: the model has to hear
 						// that its retries are not converging even when this call worked.
-						return hintResult({ 'delegate-io': { text } }, shadow, toolName, 0);
+						return hintResult({ 'delegate-io': { text } }, shadow, toolName, 0, state, args);
 					} catch (error) {
 						if (fallbackToDirect() !== true) throw error;
 						// A failed write verification is already repaired by the
@@ -1608,8 +1848,9 @@ export function apply(ctx, config) {
 						state.fallbacks += 1;
 						state.lastError = String(error?.message ?? error);
 						const count = noteOutcome(state, toolName, true);
+						noteTurnCall(state, toolName, args, true, Date.now());
 						const direct = await executeDirect(state, task, args, exec, real);
-						return hintResult(direct, real, toolName, count, state);
+						return hintResult(direct, real, toolName, count, state, args);
 					}
 				},
 			};
@@ -1652,6 +1893,13 @@ export function apply(ctx, config) {
 			recycled: 0,
 			recycleReasons: new Map(),
 			failuresByTool: new Map(),
+			// Live copies of the two switches the telemetry gate reads; refreshed
+			// on every pre-step.
+			summaryEnabled: true,
+			thinkEnabled: false,
+			// Per-turn telemetry for the post-step summary. It is reset on the user's
+			// message and never consulted to make a decision (D26): only to report.
+			turn: { startedAt: 0, steps: 0, calls: 0, failures: 0, repeats: 0, lastKey: '', lastResultAt: 0 },
 			lastError: null,
 		};
 		roots.set(agent.id, state);

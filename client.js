@@ -33,6 +33,7 @@ DSH-плагин, который уводит **чтение файлов, чт�
 
 - **дешёвый обзор файла** вместо сырого содержимого (\`delegate_inspect\`);
 - **рассуждающего воркера** для шага, который зашёл в тупик (\`delegate_think\`);
+- **телеметрию хода на каждом шаге** — модель сама решает, звать ли мыслителя.
 - **проверку делегированной записи** по файлу на диске с автоисправлением;
 - **живую телеметрию** (\`delegate_io_status\`);
 - **страницу настроек** в GUI, которая меняет всех этих воркеров без перезагрузки.
@@ -45,6 +46,7 @@ DSH-плагин, который уводит **чтение файлов, чт�
 | \`web\` | \`web_fetch\`, \`web_search\` | web reader | да |
 | \`write\` | \`write\`, \`edit\` | file writer | да |
 | \`think\` | — (глобальный \`delegate_think\`) | thinker | нет |
+| \`think-post\` | — (строка телеметрии в шаг модели) | нет | нет (только вместе с \`think\`) |
 
 Основной агент продолжает вызывать \`read\`/\`write\`/… как обычно. Плагин
 **регистрирует клон инструмента на корневом агенте**, клон затеняет настоящий
@@ -66,6 +68,11 @@ DSH-плагин, который уводит **чтение файлов, чт�
   голова и хвост плюс подсказка, где лежит копия.
 - **Fallback** — при сбое воркера инструмент выполняется напрямую в основном агенте.
 - **Верификация** — сверка файла на диске с ожидаемым содержимым, с автоисправлением.
+- **Телеметрия post-шага** — одна строка \`[delegate-io: post-step N · …]\`,
+  которую плагин дописывает в каждый шаг после результата инструмента. Она
+  сообщает факты (шаги, вызовы, сбои, время, повторы аргументов) и ничего не
+  советует: звать ли \`delegate_think\`, решает модель. Включается полем
+  \`thinkPostSummary\` и работает только при включённом мыслителе.
 
 ## Известные ограничения
 
@@ -83,6 +90,10 @@ DSH-плагин, который уводит **чтение файлов, чт�
   предсказывается правка первого вхождения.
 - Плагин меняет поведение только корневых агентов; делегированные дети
   работают с настоящими инструментами.
+- Телеметрия post-шага дописывает одну строку **в каждый** шаг хода: за долгой
+  серией шагов это заметный объём в контексте. Выключите \`thinkPostSummary\`,
+  если он мешает; отдельной частоты «только при изменении» нет намеренно —
+  она давала бы рваную историю хода.
 - Воркер заменяется, только когда сессия больше не может работать (лимит
   контекста, пропавшая сессия, незавершившийся ход). \`maxJobsPerWorker\` и
   \`workerIdleMs\` пока не влияют на жизненный цикл — см.
@@ -112,6 +123,8 @@ DSH-плагин, который уводит **чтение файлов, чт�
       thinkHelp: 'Escalated to only when a step is stuck or consequential. The thinker sees only the evidence the main agent supplies and returns a diagnosis with a next step.',
       thinkRounds: 'Clarification rounds',
       thinkEscalateAfter: 'Suggest the thinker after N failures',
+      thinkPostSummary: 'Turn telemetry on every post-step',
+      thinkPostSummaryHint: 'Adds one line to each step after a tool result: step number, delegated calls, failures, elapsed time, repeated arguments. It reports the turn and recommends nothing — whether to call the thinker stays the main agent’s decision.',
       enable: 'Delegate to a subagent',
       provider: 'Provider',
       model: 'Model',
@@ -169,6 +182,8 @@ DSH-плагин, который уводит **чтение файлов, чт�
       thinkHelp: 'Вызывается только когда шаг зашёл в тупик или решение дорого стоит. Мыслитель видит лишь те факты, что передал основной агент, и возвращает диагноз со следующим шагом.',
       thinkRounds: 'Раундов уточнения',
       thinkEscalateAfter: 'Предлагать мыслителя после N сбоев',
+      thinkPostSummary: 'Телеметрия хода на каждом шаге',
+      thinkPostSummaryHint: 'Дописывает к каждому шагу после результата инструмента одну строку: номер шага, вызовы, сбои, время и повторы аргументов. Строка сообщает факты и ничего не советует — звать мыслителя или нет, решает основной агент.',
       enable: 'Делегировать субагенту',
       provider: 'Провайдер',
       model: 'Модель',
@@ -235,6 +250,7 @@ DSH-плагин, который уводит **чтение файлов, чт�
       budgetStrategy: 'spill',
       thinkMaxTurns: 2,
       thinkEscalateAfter: 2,
+      thinkPostSummary: true,
     };
     for (const task of TASKS) {
       DEFAULTS[`${task}Enabled`] = true;
@@ -673,6 +689,18 @@ DSH-плагин, который уводит **чтение файлов, чт�
                     }),
                   ),
                 ),
+                h(
+                  'label',
+                  { style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 12 } },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: draft.thinkPostSummary === true,
+                    disabled: !writable || busy || !enabled,
+                    onChange: (event) => edit('thinkPostSummary', event.target.checked),
+                  }),
+                  t('thinkPostSummary'),
+                ),
+                h('p', { style: { margin: 0, fontSize: 12, lineHeight: 1.5, color: 'var(--dsw-alias-label-tertiary)' } }, t('thinkPostSummaryHint')),
               ),
         );
       });

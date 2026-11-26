@@ -30,6 +30,7 @@
         thinkMaxContextTokens: 0
         thinkMaxTurns: 2
         thinkEscalateAfter: 2
+        thinkPostSummary: true
         subagentProvider: spawn
         requestTimeoutMs: 900000
         fallbackToDirect: true

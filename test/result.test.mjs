@@ -111,7 +111,7 @@ function harness(config, options = {}) {
 				const childId = `child-${behaviors.length + 1}`;
 				const result = new Promise((resolve) => {
 					setImmediate(() => {
-						runBehavior(childId, request.request.prompt[0].text);
+						runBehavior(childId, request.prompt[0].text);
 						resolve({ stopReason: 'completed' });
 					});
 				});

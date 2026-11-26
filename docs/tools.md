@@ -10,7 +10,7 @@
 
 ---
 
-## `delegate_think` — [`index.js:1733`](../index.js)
+## `delegate_think` — [`index.js:1982`](../index.js)
 
 Эскалация к **рассуждающему воркеру**, когда рассуждение — узкое место.
 
@@ -25,7 +25,7 @@
 
 1. Требует `thinkEnabled`; иначе `delegate-io: the thinking worker is switched off`.
 2. `dispatch(state, 'think', ..., { capture: 'answer', prompt: thinkPrompt(args), verify: false, remember: true, requireTool: false })`.
-3. Ответ парсится `parseThinkReply` — [`index.js:318`](../index.js).
+3. Ответ парсится `parseThinkReply` — [`index.js:513`](../index.js).
 4. Невалидный ответ → `thinkFailed += 1` → ошибка
    `the thinker replied without a valid decision object`.
 5. `{"need": "..."}` → `thinkAsks += 1`, возвращается `needText`.
@@ -59,7 +59,7 @@
 ### Гейт эскалации
 
 `noteOutcome` / `escalateHint` / `hintResult` / `overallFailureHint` —
-[`index.js:1428`](../index.js) и далее. Два независимых триггера:
+[`index.js:1633`](../index.js) и далее. Два независимых триггера:
 
 **1. Один инструмент падает подряд.** Считается в `state.failuresByTool`.
 После `thinkEscalateAfter` (по умолчанию 2; `0` — выключено) к результату
@@ -100,6 +100,48 @@ delegate_think: pass the exact errors above as evidence and let it decide]
 Гейт **не решает**, что шаг нужен мыслителю: он только сообщает факт, которого
 агент не видит из одного результата.
 
+**Подсказка не может стоить результата.** Текст собирается через
+`output.render` самого инструмента, а реальные `read`/`write`/`edit`
+разыменовывают в нём `args.file_path`. Передача `undefined` вместо аргументов
+роняла рендер, и fallback-результат терялся: инструмент отвечал
+`Cannot read properties of undefined (reading 'file_path')`. Поэтому аргументы
+передаются как есть, а исключение рендера логируется (`warn`) и возвращает
+результат **без** подсказки.
+
+### Телеметрия post-шага
+
+Отдельно от гейта, и без всяких порогов: на **каждом post-шаге** (шаг без
+нового пользовательского сообщения) в пачку дописывается одна строка о ходе
+(D26). Показывается при `thinkEnabled` и `thinkPostSummary`.
+
+```
+[delegate-io: post-step 4 · 12 delegated calls · 2 failures · turn 4:10 · 3 repeats of the same arguments]
+```
+
+| Часть строки | Откуда берётся |
+|---|---|
+| `post-step N` | счётчик post-шагов с момента пользовательского сообщения; `1` — первый шаг после результата инструмента |
+| `N delegated calls` | каждый делегированный вызов, успешный или нет |
+| `N failures` | вызовы, ушедшие в ветку ошибки |
+| `turn m:ss` | время от пользовательского сообщения, открывшего ход |
+| `N repeats of the same arguments` | тот же инструмент с теми же аргументами, что и в предыдущем вызове; часть опускается при нуле |
+
+Строка **ничего не советует** и не называет `delegate_think` — иначе она
+решала бы за модель. Решение об эскалации остаётся за агентом.
+
+Строка едет в шаг как полноценное сообщение inbox, и в журнал сессии она
+попадает как `user/message`:
+
+```js
+{ id: '<uuid v4>', role: 'user', source: { kind: 'delegate-io-telemetry' }, content: [{ type: 'text', text }] }
+```
+
+`id` обязателен: журнал DSH проверяет **каждое** такое событие и отвергает
+сообщение без непустого `id` с ошибкой `lacks an identified message`. Раньше
+`id` не было — первый же post-шаг валил запись журнала и делал сессию
+незагружаемой (D27). `source.kind` отдельный, чтобы строка не считалась
+пользовательским вводом и не открывала новый ход.
+
 > `hintResult` вызывается и в ветке fallback (делегирование сорвалось, результат
 > получен прямым вызовом), и в ветке **успешного** делегированного вызова — по
 > второму триггеру агент должен узнать о несходимости независимо от того, чем
@@ -108,7 +150,7 @@ delegate_think: pass the exact errors above as evidence and let it decide]
 
 ---
 
-## `delegate_inspect` — [`index.js:1782`](../index.js)
+## `delegate_inspect` — [`index.js:2031`](../index.js)
 
 Отчёт воркера-читателя о пути вместо сырого содержимого. **Не замена `read`**:
 для точного текста нужен `read`.
@@ -129,7 +171,7 @@ delegate_think: pass the exact errors above as evidence and let it decide]
 
 ### Формат отчёта
 
-`inspectPrompt` — [`index.js:702`](../index.js) — требует ровно эту форму:
+`inspectPrompt` — [`index.js:902`](../index.js) — требует ровно эту форму:
 
 ```
 found: <1–3 предложения по focus>
@@ -155,7 +197,7 @@ confidence: <high|medium|low> · not checked: <что не прочитано>
 
 ---
 
-## `delegate_io_status` — [`index.js:1831`](../index.js)
+## `delegate_io_status` — [`index.js:2080`](../index.js)
 
 Диагностика. Параметров нет, возвращает JSON.
 

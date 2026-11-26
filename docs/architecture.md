@@ -31,13 +31,13 @@
 Основной агент
      вызывает `read` (это клон)
   ▼
-shadow.execute(args, exec)                        index.js:1585
+shadow.execute(args, exec)                        index.js:1824
   ├─ вызывающий не корневой агент?      → настоящий инструмент
   ├─ `${task}Enabled` = false?           → retireIdleWorker + настоящий инструмент
-  ├─ dispatch(state, task, …)             index.js:1525
+  ├─ dispatch(state, task, …)             index.js:1745
        └─ pickWorker (read/web/think) или fileWorker (write/edit)
            └─ очередь выбранного слота worker.chain
-               └─ runJob(...)                 index.js:1358
+               └─ runJob(...)                 index.js:1563
                 ├─ refreshWorkerEnvironment  (перепривязка, без замены)
                 ├─ compactWorkerIfOverLimit  (замена по лимиту контекста)
                 ├─ prepareVerification    (только write/edit)
@@ -55,7 +55,7 @@ shadow.execute(args, exec)                        index.js:1585
 
 ## Клоны инструментов
 
-`mount(state, task)` — [`index.js:1554`](../index.js).
+`mount(state, task)` — [`index.js:1793`](../index.js).
 
 Для каждого инструмента из `TASKS`:
 
@@ -81,7 +81,7 @@ shadow.execute(args, exec)                        index.js:1585
 
 ## Наблюдение за воркером
 
-`ctx.on('session/event', ...)` — [`index.js:887`](../index.js).
+`ctx.on('session/event', ...)` — [`index.js:1087`](../index.js).
 
 `workersByChild` отображает `childId → { state, worker }`. Пока у воркера есть
 активная `observation`, события дочерней сессии собираются так:
@@ -96,7 +96,7 @@ shadow.execute(args, exec)                        index.js:1585
 
 ## Сигналы и таймауты
 
-- `withTimeout` — [`index.js:796`](../index.js): гонка работы и `setTimeout`
+- `withTimeout` — [`index.js:996`](../index.js): гонка работы и `setTimeout`
   на `requestTimeoutMs`; в `finally` проверяется `signal.aborted`.
 - На таймауте/отмене вызывается `interruptWorker` (`ctx.subagents.interrupt`) —
   воркер гасится, а не остаётся висеть.
@@ -109,17 +109,45 @@ shadow.execute(args, exec)                        index.js:1585
 
 ## `agent/pre-step`
 
-[`index.js:1551`](../index.js):
+Хук читает два живых переключателя (инвариант 3) и вызывает чистую
+`filterPreStep`, [`index.js:380`](../index.js):
 
 ```js
-ctx.on('agent/pre-step', async (payload, next) =>
-  filterPreStep(roots.get(payload.agent.id), await next()));
+ctx.on('agent/pre-step', async (payload, next) => {
+  const decision = await next();
+  const state = stateForStep(roots, payload);
+  if (state !== undefined) {
+    state.summaryEnabled = thinkPostSummary();
+    state.thinkEnabled = routeFor('think').enabled === true;
+  }
+  return filterPreStep(state, decision);
+});
 ```
 
-`filterPreStep` вычищает из пачки сообщений уведомления
-«Background subagent … finished» **своих** воркеров (`withoutWorkerNotices`,
-[`index.js:191`](../index.js)). Пачка может стать пустой — это намеренно,
-см. [`decisions.md`](decisions.md#d1-pre-step-не-может-отказать-в-шаге).
+**Форму `payload` задаёт Host, и поле `agent` в ней не гарантировано.**
+Прежний хук читал `payload.agent.id` — в развёрнутой сборке этого поля нет, и
+каждый шаг падал с `Cannot read properties of undefined (reading 'id')`: чат
+жил, а делегирование не начиналось ни разу. Поэтому корень ищет
+[`stateForStep`](../index.js#L423), `index.js:423`: пробует `agent.id`, `agentId`,
+`id` и — только если корень ровно один — берёт его без идентификатора.
+При нескольких корнях и неопознанном шаге возвращается `undefined`: строка
+телеметрии не приписывается чужому агенту, а не падает.
+
+`filterPreStep` делает две вещи **в этом порядке**:
+
+1. Вычищает уведомления «Background subagent … finished» **своих** воркеров
+   (`withoutWorkerNotices`, [`index.js:351`](../index.js)). Фильтрация
+   безусловна: она обязана работать и для корня, которого плагин не
+   отслеживает.
+2. На **post-шаге** (пачка без пользовательского сообщения) дописывает одну
+   строку телеметрии хода — шаг, вызовы, сбои, время, повторы аргументов
+   (`turnTelemetry`, [`index.js:305`](../index.js)). Строка сообщает факты и
+   ничего не советует: звать ли мыслителя, решает модель (D26).
+
+Пачка может стать пустой — это намеренно, см.
+[`decisions.md`](decisions.md#d1-pre-step-не-может-отказать-в-шаге). Строка
+телеметрии — единственное, что плагин в пачку **добавляет**, и только при
+включённых `thinkEnabled` и `thinkPostSummary`.
 
 ## Инварианты
 
@@ -135,7 +163,8 @@ ctx.on('agent/pre-step', async (payload, next) =>
 5. **Ошибка верификации не уходит в fallback.** `error.delegateIoVerification`
    перебрасывается: файл уже исправлен, повторный `edit` применился бы дважды.
 6. **`pre-step` не отказывает.** Может вернуть пустую `enter`-пачку, но не
-   `reject`/`blocked`.
+   `reject`/`blocked`. Добавлять в пачку можно только строку телеметрии и
+   только на post-шаге; советовать мыслителя плагин не может (D26).
 7. **Отчёт без вызова инструмента невалиден.** `capture: 'answer'` требует
    `usedTool === true`, если не задано `requireTool: false` (только thinker).
 8. **Воркер — слот пула, и воркеров ровно `WORKERS_PER_TASK[task]`.** Каждый
@@ -155,6 +184,12 @@ ctx.on('agent/pre-step', async (payload, next) =>
 10. **Результат воркера берётся из событий**, а не из ответа модели.
 11. **Всё, что может не сработать, деградирует явно** — через `ctx.logger.warn`
     и корректный fallback, без «немого» пустого результата.
+12. **Подсказка эскалации не может стоить результата.** `hintResult`
+    рендерит результат рендерером самого инструмента и передаёт ему настоящие
+    аргументы; если рендер бросил, результат возвращается без подсказки.
+    Нарушение этого правила дороже отсутствия подсказки: инвариант 4
+    (fallback) перестаёт работать, потому что упавший рендер затирает уже
+    полученный прямой результат. Проверяется `test/activation.test.mjs`.
 
 ## Жизненный цикл состояния
 

@@ -116,7 +116,7 @@ function harness(config) {
 				const result = new Promise((resolve) => {
 					setImmediate(() => {
 						try {
-							runTurn(childId, request.request.prompt[0].text);
+							runTurn(childId, request.prompt[0].text);
 						} finally {
 							resolve({ stopReason: 'completed' });
 						}

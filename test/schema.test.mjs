@@ -33,6 +33,7 @@ const formFields = [
 	]),
 	'thinkMaxTurns',
 	'thinkEscalateAfter',
+	'thinkPostSummary',
 	'subagentProvider',
 	'requestTimeoutMs',
 	'maxJobsPerWorker',

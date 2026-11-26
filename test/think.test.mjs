@@ -85,7 +85,7 @@ function harness(config) {
 				const result = new Promise((resolve) => {
 					setImmediate(() => {
 						try {
-							runTurn(childId, request.request.prompt[0].text);
+							runTurn(childId, request.prompt[0].text);
 						} finally {
 							resolve({ stopReason: 'completed' });
 						}
@@ -134,7 +134,21 @@ function harness(config) {
 		...config,
 	});
 
-	return { root, rootTools, globalTools, calls, script, activations };
+	/**
+	 * Deliver one step decision to every pre-step listener, as the loop does.
+	 *
+	 * `payload` is a parameter, not a constant: the Host decides its shape, and
+	 * the plugin must survive a build that sends no `agent` field at all.
+	 */
+	async function prestep(decision, payload = { agent: root }) {
+		let current = decision;
+		for (const listener of handlers.get('agent/pre-step') ?? []) {
+			current = await listener(payload, async () => current);
+		}
+		return current;
+	}
+
+	return { root, rootTools, globalTools, calls, script, activations, prestep };
 }
 
 /** Run one global tool as the root agent. */
@@ -179,7 +193,7 @@ assert.equal(parseThinkReply(undefined), undefined);
 	const h = harness({ thinkProvider: 'thinker-provider', thinkModel: 'thinker-model' });
 	h.script.push({ answer: decision('decided', 'act') });
 	await call(h, 'delegate_think', { question: 'q', evidence: 'e' });
-	const options = h.activations[0].request.agentOptions;
+	const options = h.activations[0].agentOptions;
 	assert.equal(options.provider, 'thinker-provider');
 	assert.equal(options.model, 'thinker-model');
 	assert.equal(options.reasoningEffort, 'high', 'the thinker reasons even though the main agent does not');
@@ -190,7 +204,7 @@ assert.equal(parseThinkReply(undefined), undefined);
 	const h = harness({});
 	h.script.push({ answer: decision('decided', 'act') });
 	await call(h, 'delegate_think', { question: 'q', evidence: 'e' });
-	const options = h.activations[0].request.agentOptions;
+	const options = h.activations[0].agentOptions;
 	assert.equal(options.provider, 'main');
 	assert.equal(options.model, 'main-model');
 	assert.equal(options.reasoningEffort, 'high', 'inheriting the route must not inherit `off`');
@@ -313,6 +327,92 @@ assert.equal(parseThinkReply(undefined), undefined);
 		const result = await shadow.execute({ file_path: 'a.txt' }, exec);
 		assert.ok(!String(result?.['delegate-io']?.text ?? '').includes('delegate_think'), 'a zero threshold never hints');
 	}
+}
+
+
+// 11. The post-step telemetry reaches the model through the real `apply()`.
+//     The counters are fed by the delegated calls themselves, so the line
+//     reports what the main agent cannot see from one tool result (D26).
+{
+	const h = harness({ thinkEnabled: true, thinkPostSummary: true });
+	h.script.push({ toolResult: 'file a' }, { toolResult: 'file b' }, { toolResult: 'file c' });
+	const shadow = h.rootTools.get('read');
+	const exec = { agent: h.root, signal: new AbortController().signal };
+	const userBatch = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Read the files.' }] };
+	// The opening step of a turn carries no line: nothing has happened yet.
+	const opened = await h.prestep({ kind: 'enter', messages: [userBatch] });
+	assert.deepEqual(opened.messages, [userBatch], 'the opening step is untouched');
+	await shadow.execute({ file_path: 'a.txt' }, exec);
+	await shadow.execute({ file_path: 'b.txt' }, exec);
+	// The same path twice in a row on purpose: that is the loop the model
+	// cannot see from a single tool result.
+	await shadow.execute({ file_path: 'b.txt' }, exec);
+	const after = await h.prestep({ kind: 'enter', messages: [] });
+	assert.equal(after.kind, 'enter', 'the step is never refused');
+	assert.equal(after.messages.length, 1, 'the post-step carries one line');
+	const text = after.messages[0].content[0].text;
+	assert.match(text, /^\[delegate-io: /);
+	// The line is appended to the session as a `user/message`: the Host rejects
+	// an unidentified message and the write failure made the session unloadable
+	// (D27), so identity travels with the line even through the real `apply()`.
+	assert.match(after.messages[0].id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, 'the line is an identified message');
+	assert.match(text, /3 delegated calls/, 'every call is counted');
+	assert.match(text, /0 failures/, 'a healthy turn says so');
+	assert.match(text, /1 repeat of the same arguments/, 'the a.txt repeat is visible');
+	assert.doesNotMatch(text, /delegate_think|you should/i, 'the line never advises');
+}
+
+// 12. Thinking about it is still the model's job: the line rides along, and
+//     it disappears when either switch is off.
+{
+	const h = harness({ thinkEnabled: true, thinkPostSummary: false });
+	h.script.push({ toolResult: 'file a' });
+	const shadow = h.rootTools.get('read');
+	const exec = { agent: h.root, signal: new AbortController().signal };
+	await shadow.execute({ file_path: 'a.txt' }, exec);
+	const after = await h.prestep({ kind: 'enter', messages: [] });
+	assert.deepEqual(after.messages, [], 'the summary switch turns the line off');
+}
+
+// 13. With the thinker switched off no line is shown: a line would invite the
+//     model to a tool it does not have (D16).
+{
+	const h = harness({ thinkEnabled: false, thinkPostSummary: true });
+	h.script.push({ toolResult: 'file a' });
+	const shadow = h.rootTools.get('read');
+	const exec = { agent: h.root, signal: new AbortController().signal };
+	await shadow.execute({ file_path: 'a.txt' }, exec);
+	const after = await h.prestep({ kind: 'enter', messages: [] });
+	assert.deepEqual(after.messages, [], 'no line while the thinker is off');
+}
+
+
+// 14. The regression that broke delegation in the deployed build: the Host's
+//     `agent/pre-step` payload has no `agent`, and the hook read
+//     `payload.agent.id`, so every step threw
+//     "Cannot read properties of undefined (reading 'id')" before a single
+//     request was made. The hook must never assume that field.
+{
+	const h = harness({ thinkEnabled: true, thinkPostSummary: true });
+	h.script.push({ toolResult: 'file a' });
+	const shadow = h.rootTools.get('read');
+	const exec = { agent: h.root, signal: new AbortController().signal };
+	// The decisive shape: no `agent` anywhere in the payload.
+	const bare = { kind: 'enter' };
+	const opened = await h.prestep({ kind: 'enter', messages: [] }, bare);
+	assert.equal(opened.kind, 'enter', 'a payload without `agent` must not crash the step');
+	await shadow.execute({ file_path: 'a.txt' }, exec);
+	const after = await h.prestep({ kind: 'enter', messages: [] }, bare);
+	assert.equal(after.kind, 'enter', 'the post-step still runs');
+	assert.equal(after.messages.length, 1, 'the single tracked root still gets its telemetry');
+	assert.match(after.messages[0].content[0].text, /1 delegated call/);
+}
+
+// 15. Same, when the payload is missing altogether.
+{
+	const h = harness({ thinkEnabled: true, thinkPostSummary: true });
+	const after = await h.prestep({ kind: 'enter', messages: [] }, undefined);
+	assert.equal(after.kind, 'enter', 'an absent payload is not a failure either');
 }
 
 console.log('delegate-io: thinking worker checks passed');

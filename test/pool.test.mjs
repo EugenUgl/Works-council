@@ -452,6 +452,8 @@ function call(shadow, root, args) {
 				},
 			],
 		]),
+		// No `turn` and no switches: this case is about notices alone, and the
+		// telemetry gate is covered by `test/prestep.test.mjs`.
 	};
 	assert.deepEqual(filterPreStep(poolState, { kind: 'enter', messages: [notice] }).messages, [], 'a slot-1 notice is filtered');
 	// An unrelated child is still left alone.
