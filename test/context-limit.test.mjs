@@ -296,6 +296,9 @@ function call(shadow, root, args) {
 	const status = h.globalTools.get('delegate_io_status');
 	const report = await status.execute({}, { agent: h.root, signal: new AbortController().signal });
 	assert.ok(report.tools !== undefined, 'the status carries a tool-visibility section');
+	// Stage 2 of D29: `delegate_shell` keeps its registration but leaves the
+	// visibility contract, because `pwsh` became a clone and the tool is no
+	// longer the way the shell worker is reached.
 	assert.deepEqual(Object.keys(report.tools.tools).sort(), ['delegate_inspect', 'delegate_io_status', 'delegate_think']);
 	for (const [name, entry] of Object.entries(report.tools.tools)) {
 		assert.equal(typeof entry.registered, 'boolean', `${name} reports registration`);

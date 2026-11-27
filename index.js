@@ -76,7 +76,7 @@ const SUMMARY_INPUT_MAX = 80000;
  * and its page stay unchanged, and the size of a pool is a property of the
  * delegation model, not of one deployment.
  */
-const WORKERS_PER_TASK = { read: 3, web: 3, write: 3, think: 1 };
+const WORKERS_PER_TASK = { read: 3, web: 3, write: 3, shell: 3, think: 1 };
 
 /** Cordis plugin name; also the settings namespace the row's configuration page edits. */
 export const name = 'delegate-io';
@@ -86,6 +86,13 @@ const TASKS = [
 	{ task: 'read', tools: ['read'], label: 'file reader', focus: 'reading files' },
 	{ task: 'web', tools: ['web_fetch', 'web_search'], label: 'web reader', focus: 'reading web pages' },
 	{ task: 'write', tools: ['write', 'edit'], label: 'file writer', focus: 'writing files' },
+	// Stage 2 of D29: `pwsh` is shadowed like `read`/`write`, so every command
+	// of the main agent runs in a pool slot. The capture is the verbatim
+	// `tool/result`: `pwsh` returns stdout and stderr in one result, so a
+	// report on top of it would be a paraphrase (D5) and would drop data.
+	// Nothing here is verified, and nothing can be: the boundary of what a
+	// command may do is `sandboxPolicy`, not this list.
+	{ task: 'shell', tools: ['pwsh'], label: 'shell worker', focus: 'running commands' },
 	// The thinker shadows nothing: `delegate_think` is a global tool, and the
 	// worker reads no files of its own — it asks its caller for facts instead.
 	{ task: 'think', tools: [], label: 'thinker', focus: 'deciding a stuck step', global: true },
@@ -114,6 +121,11 @@ export const Config = z.object({
 	writeModel: z.string().default('').volatile().description('Model of the file-writing worker; empty inherits the main agent.'),
 	writeReasoningEffort: z.string().default('').volatile().description('Reasoning effort of the file-writing worker; empty uses the model default.'),
 	writeMaxContextTokens: z.number().default(0).volatile().description('Compact this worker past this many tokens; 0 is unlimited.'),
+	shellEnabled: z.boolean().default(false).volatile().description('Delegate shell commands to a worker through delegate_shell. Off by default: stage 1 of D29 keeps the main agent\'s own pwsh reachable.'),
+	shellProvider: z.string().default('').volatile().description('Provider of the shell worker; empty inherits the main agent.'),
+	shellModel: z.string().default('').volatile().description('Model of the shell worker; empty inherits the main agent.'),
+	shellReasoningEffort: z.string().default('').volatile().description('Reasoning effort of the shell worker; empty uses the model default.'),
+	shellMaxContextTokens: z.number().default(0).volatile().description('Compact this worker past this many tokens; 0 is unlimited.'),
 	thinkEnabled: z.boolean().default(false).volatile().description('Expose delegate_think, the tool that asks a reasoning worker to decide a stuck or consequential step.'),
 	thinkProvider: z.string().default('').volatile().description('Provider of the thinking worker; empty inherits the main agent.'),
 	thinkModel: z.string().default('').volatile().description('Model of the thinking worker; empty inherits the main agent.'),
@@ -614,6 +626,22 @@ export function apply(ctx, config) {
 		return valueOf(config?.inspectEnabled, true) !== false;
 	}
 
+	/**
+	 * Whether delegate_shell is exposed.
+	 *
+	 * Read on every call, like every other task switch (invariant 3): stage 1 of
+	 * D29 ships this tool switched off, and the settings page must be able to
+	 * turn it on in a live session without a restart. The default is `false`
+	 * rather than "inherit routeFor('shell')", because the tool itself, not just
+	 * the worker, is what must stay out of the way while `pwsh` is still the
+	 * main agent's own tool.
+	 *
+	 * @returns {boolean} True when the shell tool may run.
+	 */
+	function shellEnabled() {
+		return valueOf(config?.shellEnabled, false) === true;
+	}
+
 	/** Characters a delegate_inspect report may occupy; 0 keeps it whole. */
 	function inspectMaxChars() {
 		const value = Number(valueOf(config?.inspectMaxChars, 4000));
@@ -888,6 +916,59 @@ export function apply(ctx, config) {
 			`and nothing else — no summary, no commentary, no markdown fences, no questions. ` +
 			`Do not call send_message.`
 		);
+	}
+
+	/**
+	 * The worker instruction for one shell command.
+	 *
+	 * A plain `persona` would ask for `OK` and nothing else, which is right for
+	 * a worker whose tool result the caller reads itself — and is exactly why it
+	 * is wrong here: the caller of `pwsh` reads the result text, and a shell
+	 * command's result is only meaningful together with what it did *not* show.
+	 * The worker may therefore not reshape, trim, or summarise the output, and
+	 * may not paper over a refusal: an exit code and a stderr block are data the
+	 * main agent acts on, so the worker reports them and stops.
+	 *
+	 * The sandbox is named on purpose. A denied command is a normal answer, not
+	 * a problem to work around: retrying another way would hide a policy
+	 * decision from the caller and turn a refusal into a silent workaround.
+	 *
+	 * Note what `OK` is *not* here: it is the worker's own reply, never the
+	 * result. The plugin still captures the `tool/result` event (D5), so the
+	 * caller receives the command output itself, exit code and stderr block
+	 * included, while `OK` only keeps the worker from spending tokens on a
+	 * restatement nobody reads. Stage 1 (`delegate_shell`) and stage 2 (this
+	 * clone) therefore return byte-identical results for the same command.
+	 *
+	 * @param {object} definition One entry of `TASKS`.
+	 * @returns {string} The worker's persona for a shell job.
+	 */
+	function shellPrompt(definition) {
+		return (
+			`You are a delegated ${definition.label} working for a coding agent. ` +
+			`Execute the one command in this message by calling the named tool exactly once. ` +
+			`The caller reads that tool's result itself, so never restate, shorten, or summarise the output: reply with exactly "OK" ` +
+			`and nothing else — no summary, no commentary, no markdown fences, no questions. ` +
+			`Do not retry a command that failed, do not work around a sandbox refusal, and do not change the command, ` +
+			`its arguments, or the working directory. A denial or a non-zero exit is an answer the caller needs. ` +
+			`Do not call send_message.`
+		);
+	}
+
+	/**
+	 * Pick the worker instruction for one task type.
+	 *
+	 * `shell` is the only task whose output is not self-describing: a reader or
+	 * a writer hands over a value the caller inspects, while a command hands
+	 * over an exit code buried in text the caller cannot see the process of.
+	 * That difference lives here, and only here, so `runJob` stays one path.
+	 *
+	 * @param {string} task One key of `TASKS`.
+	 * @param {object} definition The matching `TASKS` entry.
+	 * @returns {string} The persona prefix of the worker prompt.
+	 */
+	function personaFor(task, definition) {
+		return task === 'shell' ? shellPrompt(definition) : persona(definition);
 	}
 
 	/**
@@ -1454,6 +1535,88 @@ export function apply(ctx, config) {
 	}
 
 	/**
+	 * The sandbox mode the parent currently runs under, or `''` when the policy
+	 * service cannot answer. Kept separate from {@link environmentOf} so the
+	 * re-pin can replay the mode alone without re-reading the cwd.
+	 */
+	function parentSandboxMode(root) {
+		try {
+			return ctx.get('sandboxPolicy')?.resolve({ session: root.session })?.mode ?? '';
+		} catch {
+			return '';
+		}
+	}
+
+	/**
+	 * Copy the parent's current sandbox mode onto the worker's own log.
+	 *
+	 * The delegation seed in `dsh-subagent` captures the parent's mode exactly
+	 * once, when the child session is created ("a later parent switch belongs
+	 * to the parent's future, not to this child"), so on its own a switch made
+	 * after the worker started never reaches it. A resident worker is exactly
+	 * that case: it outlives many parent switches by design. Appending
+	 * `sandbox/mode` here re-establishes the invariant the worker is supposed
+	 * to hold — it runs under the parent's current scope — without spawning a
+	 * new session, which would throw the accumulated history away.
+	 *
+	 * The event is log-only and durable, so a restart or resume replays the
+	 * same mode; `sandboxPolicy.resolve()` and every confined call read the
+	 * child's own last `sandbox/mode`, so the append takes effect on the
+	 * worker's next confined call. `source: 'delegation'` marks it as seeded
+	 * policy rather than a runtime switch made inside the child.
+	 *
+	 * Best effort: a session that refuses the append (an unknown mode, a
+	 * detached log) must not fail the delegated call, so the failure is warned
+	 * about and the worker keeps its previous policy.
+	 *
+	 * A log records history, not the current state, so the event is appended
+	 * only when the mode actually differs. A cwd-only drift must not add one
+	 * either: it re-pins the working directory, and the mode is already right.
+	 *
+	 * @param child - the live worker agent whose log receives the event.
+	 * @param mode - the parent's current sandbox mode.
+	 * @param task - the task whose worker is being re-pinned, for the log line.
+	 * @returns Whether the child now runs under `mode`: `false` when the append
+	 *   was refused, so the caller can retry instead of recording a success
+	 *   that never happened.
+	 */
+	function applySandboxModeToWorker(child, mode, task) {
+		if (mode === '' || child === undefined) return false;
+		const append = child.session?.append;
+		const policy = ctx.get('sandboxPolicy');
+		let current;
+		try {
+			current = policy?.resolve?.({ session: child.session })?.mode;
+		} catch {
+			current = undefined;
+		}
+		if (current === mode) return true;
+		if (typeof append !== 'function') return false;
+		try {
+			append.call(child.session, 'sandbox/mode', { mode, source: 'delegation' });
+		} catch (error) {
+			ctx.logger?.warn?.(
+				'delegate-io: seeding sandbox mode %s onto the %s worker failed, it keeps its previous policy: %o',
+				mode,
+				task,
+				error,
+			);
+			return false;
+		}
+		// Verify by re-reading the child's own last mode rather than trusting the
+		// append: a log that accepts the event but does not fold it (a detached
+		// stream, a session that replayed a different tail) is the same failure
+		// from the caller's point of view, and the retry path is identical.
+		let after;
+		try {
+			after = policy?.resolve?.({ session: child.session })?.mode;
+		} catch {
+			after = undefined;
+		}
+		return after === mode;
+	}
+
+	/**
 	 * Re-pin a resident worker to the parent's current permission scope.
 	 *
 	 * A worker session is created under the parent's sandbox mode and working
@@ -1462,17 +1625,41 @@ export function apply(ctx, config) {
 	 * project switch. The scope is re-applied instead: the worker keeps its
 	 * history and simply runs the next task under the new scope.
 	 *
+	 * Both halves of the scope have to travel. The cwd was re-applied from the
+	 * start, but the sandbox mode was only ever captured at creation, so a
+	 * parent that switched to a wider or narrower mode left its resident
+	 * workers running under the stale one — the delegation seed's own
+	 * "fixed when started" rule, applied to a session that is never restarted.
+	 * The mode is now re-applied too, as a `sandbox/mode` event on the child's
+	 * log (see {@link applySandboxModeToWorker}).
+	 *
 	 * @param state - the root agent's delegation state.
 	 * @param worker - the task's worker record.
 	 */
 	function refreshWorkerEnvironment(state, worker) {
 		if (worker.childId === undefined) return;
 		const environment = environmentOf(state.agent);
-		if (worker.environment === environment) return;
-		const previous = worker.environment;
-		worker.environment = environment;
 		const child = liveWorkerAgent(worker.childId);
-		if (child === undefined) return;
+		if (child === undefined) {
+			// The child is not live; the next call starts a new one under the
+			// current environment, so the cached value is whatever comes next.
+			worker.environment = environment;
+			return;
+		}
+		// The mode is re-applied on every job instead of only when the cached
+		// environment differs. The cache is recorded *after* the append is
+		// proven, and it used to be recorded before: one refused append then
+		// left the worker pinned to the mode it was born under for the rest of
+		// its life, while the plugin believed the switch had landed. That is
+		// how a `shell` worker keeps `read-only` after the user widens the
+		// session — every `pwsh` command fails to write while `write` works,
+		// because only the shell worker kept the stale mode (D32). The append is
+		// idempotent: it returns early when the child already runs under the
+		// parent's mode, so an unchanged environment still grows no log.
+		const pinned = applySandboxModeToWorker(child, parentSandboxMode(state.agent), worker.task);
+		const previous = worker.environment;
+		if (pinned === true) worker.environment = environment;
+		if (previous === environment) return;
 		try {
 			ctx.get('workingDirectory')?.set?.(child, state.agent.session?.header?.cwd ?? '');
 			ctx.logger?.info?.(
@@ -1500,7 +1687,7 @@ export function apply(ctx, config) {
 	 */
 	async function compactWorkerIfOverLimit(state, worker, signal) {
 		const limit = contextLimitOf(worker.task);
-		if (limit <= 0 || worker.childId === undefined) return;
+		if (worker.childId === undefined) return;
 		const child = liveWorkerAgent(worker.childId);
 		if (child === undefined) {
 			// The runtime no longer exposes this child. That is not a policy
@@ -1516,6 +1703,7 @@ export function apply(ctx, config) {
 		}
 		const before = contextTokensOf(child.session);
 		worker.contextTokens = before;
+		if (limit <= 0) return;
 		if (before < limit) return;
 		const compaction = ctx.get('compaction');
 		if (compaction?.compactNow === undefined) {
@@ -1570,10 +1758,22 @@ export function apply(ctx, config) {
 		refreshWorkerEnvironment(state, worker);
 		// The one and only replacement trigger: the worker's own context limit.
 		await compactWorkerIfOverLimit(state, worker, exec.signal);
+		// A live `shell` worker must not outlive the sandbox mode it was born
+		// under. The token meter prices a child by replaying its own committed
+		// log, so a child that has run many turns yet measures 0 is one the meter
+		// cannot price (observed live: 39 calls, `contextTokens: 0`, while a
+		// sibling session on the same process read 25303 for the same task). The
+		// limit cannot bound what it cannot read, so for `shell` the call counter
+		// is the second, coarse trigger — and only while the reading is 0. Any
+		// live number, however small, keeps the context limit the authority
+		// (D15, D29a).
+		if (task === 'shell' && worker.childId !== undefined && worker.contextTokens === 0 && worker.jobs >= maxJobsPerWorker()) {
+			recycleChild(state, worker, `token meter blind after ${worker.jobs} calls`);
+		}
 		const prompt =
 			typeof jobOptions.prompt === 'string'
 				? jobOptions.prompt
-				: `${persona(definition)}\n\n${taskMessage(task, toolName, args)}`;
+				: `${personaFor(task, definition)}\n\n${taskMessage(task, toolName, args)}`;
 		state.started += 1;
 		let turnSettled = false;
 		try {
@@ -1929,6 +2129,10 @@ export function apply(ctx, config) {
 	}
 
 	/** The global tools this plugin registers; `delegate_io_status` reports these. */
+	// Only the global tools exist here as separate tools. `shell` stopped being
+	// one in stage 2 of D29: `delegate_shell` is kept registered for sessions
+	// that still reference it, but it is no longer part of the visibility
+	// contract, because `pwsh` is now a clone like `read`/`write`.
 	const GLOBAL_TOOLS = ['delegate_think', 'delegate_inspect', 'delegate_io_status'];
 
 	/**
@@ -1980,19 +2184,38 @@ export function apply(ctx, config) {
 
 	ctx.tools.register({
 		name: 'delegate_think',
+		// The criteria are stated as things visible in the transcript rather than
+		// as an inner state. The old wording asked the model to notice that
+		// "reasoning is the bottleneck" — a condition an agent running with
+		// reasoningEffort `off` has no way to observe — and closed with "do not
+		// use it for routine steps", which read as a ban on exactly the long,
+		// slow stretch that was really stuck. A step can stall while every single
+		// call succeeds: fifteen variants of one command, each returning
+		// something. That is why the description says a successful call is not
+		// proof of progress (D31).
 		description:
-			'Escalate to a reasoning worker when reasoning is the bottleneck: after the same failure twice, ' +
-			'when two approaches conflict, before an irreversible change, or when the request needs a design decision. ' +
-			'The thinker sees only the evidence you supply and may ask you one or two clarifying questions, ' +
-			'so answer them with exact facts. Do not use it for routine steps you can complete directly.',
+			'Escalate to a reasoning worker when a decision is not resolving from what you already have. ' +
+			'Triggers: the same tool failed twice in a row; two approaches conflict and you cannot choose; ' +
+			'you have run the same command or query three or more times with variations and each result told you nothing new; ' +
+			'you are about to do something irreversible (delete, overwrite, push, publish, send); ' +
+			'or the request needs a design decision with trade-offs you cannot settle alone. ' +
+			'A successful call is not proof of progress — if the last several calls produced no new fact, that is the moment to escalate. ' +
+			'The thinker sees only the evidence you supply, so pass exact errors, commands, paths and outputs verbatim; ' +
+			'it may ask one or two clarifying questions. Do not escalate a step you can finish in one direct call.',
 		parameters: {
 			type: 'object',
 			additionalProperties: false,
 			properties: {
-				question: { type: 'string', description: 'What must be decided, in one or two sentences.' },
+				question: {
+					type: 'string',
+					description:
+						'What must be decided, in one or two sentences: the choice in front of you and what blocks it, not the history of how you got here.',
+				},
 				evidence: {
 					type: 'string',
-					description: 'Exact errors, paths, outputs, and attempts. Verbatim from the tool results, never a paraphrase.',
+					description:
+						'Exact errors, commands, paths and outputs, verbatim from the tool results, never a paraphrase. ' +
+						'Include the last two attempts with their actual output, and say explicitly when they differ only in quoting, paths or formatting — that is the evidence the thinker needs.',
 				},
 			},
 			required: ['question', 'evidence'],
@@ -2076,6 +2299,48 @@ export function apply(ctx, config) {
 		},
 	});
 
+	// Stage 2 of D29 keeps this tool registered without registering it as
+	// public: `pwsh` is the clone now, so the tool is dead for new sessions.
+	ctx.tools.register({
+		name: 'delegate_shell',
+		description:
+			'Run one shell command in the delegated shell worker instead of in the main agent. ' +
+			'Returns the command output verbatim, stdout and stderr together, exactly as the `pwsh` tool returns it. ' +
+			'Use it for read-only surveys — logs, process and network state, repository history — when the output is long ' +
+			'or would be thrown away. The worker keeps its own history between calls, so later commands in the same session ' +
+			'see what earlier ones printed. The command runs under the same file sandbox as the main agent.',
+		parameters: {
+			type: 'object',
+			additionalProperties: false,
+			properties: {
+				command: { type: 'string', description: 'The PowerShell command to run.' },
+				description: { type: 'string', description: 'Clear, concise description of what the command does.' },
+				workdir: { type: 'string', description: 'Working directory for the command; defaults to the session directory.' },
+			},
+			required: ['command', 'description'],
+		},
+		output: {
+			schema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string' } }, required: ['text'] },
+			render: (_args, value) => [{ type: 'text', text: value.text }],
+		},
+		async execute(args, exec) {
+			const caller = exec.agent;
+			const state = caller === undefined ? undefined : roots.get(caller.id);
+			if (state === undefined) throw new Error('delegate-io: delegate_shell is available to the main agent only');
+			if (!shellEnabled()) throw new Error('delegate-io: delegate_shell is switched off');
+			// Stage 2 (D29): `pwsh` is the clone of this task, and `state.tools`
+			// holds the real tool captured at mount — asking the registry again
+			// would return the clone for this agent and delegate a second time.
+			const real = state.tools.get('pwsh');
+			if (real === undefined) throw new Error('delegate-io: the pwsh tool is not registered, so delegate_shell cannot run');
+			const text = await dispatch(state, 'shell', 'pwsh', args, exec, real);
+			// `dispatch` already applied `capResult` to the worker's text, so the
+			// result here is a string, not an execution value: wrapping it in the
+			// envelope keeps the tool contract identical to the inline tools.
+			return { text };
+		},
+	});
+
 	ctx.tools.register({
 		name: 'delegate_io_status',
 		description: 'Report the live state of the delegate-io plugin: delegated tools, tool visibility for this agent, workers, context limits and compactions, result spills, digests, reports, write verifications, and failures.',
@@ -2106,6 +2371,7 @@ export function apply(ctx, config) {
 					escalated: state.escalated,
 					compacted: state.compacted,
 					compactionFailures: state.compactionFailures,
+					failures: state.failures,
 					recycled: state.recycled,
 					recycleReasons: Object.fromEntries(state.recycleReasons),
 					lastError: state.lastError,

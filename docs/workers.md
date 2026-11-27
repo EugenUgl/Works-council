@@ -22,7 +22,7 @@
 сессии; три сессии — цена параллелизма, которую платят только при
 одновременных вызовах.
 
-`workerFor` — [`index.js:1224`](../index.js) — возвращает пул
+`workerFor` — [`index.js:1305`](../index.js) — возвращает пул
 `{ task, workers[] }`; запись слота содержит:
 
 | Поле | Смысл |
@@ -55,7 +55,7 @@
 |---|---|
 | Простой (долгий ход основного агента) | ничего; сессия сохраняется |
 | Счётчик вызовов | ничего; `maxJobsPerWorker`/`workerIdleMs` ещё читаются из конфига, но **жизненным циклом не управляют** (см. «Долг» ниже) |
-| Смена режима песочницы или `cwd` | `refreshWorkerEnvironment` **перепривязывает** воркера, не пересоздавая |
+| Смена режима песочницы или `cwd` | `refreshWorkerEnvironment` **перепривязывает** воркера (новый `sandbox/mode` в журнал + `workingDirectory.set`), не пересоздавая; повторяется на каждом задании, пока запись не применится (D32) |
 | Ошибка одного вызова (ошибка инструмента, отказ верификации, ответ без вызова инструмента) | `failures += 1`, `lastError`, `warn`; сессия остаётся, следующий вызов повторяется в ней |
 | Ошибка компакции | `compactionFailures += 1`, сессия остаётся (кроме отмены) |
 | Ход не дошёл до `turn/end` | `failures += 1`, `warn` с пометкой «unsettled turn»; **сессия остаётся** |
@@ -82,7 +82,7 @@ observation снимается в `finally` раньше, чем следующ�
 
 ## Очередь и выбор слота
 
-`dispatch` — [`index.js:1745`](../index.js):
+`dispatch` — [`index.js:1915`](../index.js):
 
 ```js
 const worker = task === 'write' ? fileWorker(pool, args?.file_path) : pickWorker(pool);
@@ -99,17 +99,17 @@ return run;
 
 - **У каждого слота своя цепочка**: одна сессия по-прежнему не ведёт два хода
   одновременно.
-- **`pickWorker` выбирает слот с наименьшим `pending`** — [`index.js:1271`](../index.js).
+- **`pickWorker` выбирает слот с наименьшим `pending`** — [`index.js:1352`](../index.js).
   Это и есть параллелизм пула: без выбора все вызовы вставали бы в одну
   цепочку, и три сессии ничего бы не изменили.
 - **Ничья уходит младшему слоту**, поэтому серийная задача копит историю на
   слоте 0, а не размазывает её по трём.
 - **`write`/`edit` выбираются по `file_path`** (`fileWorker`,
-  [`index.js:1299`](../index.js)), чтобы правки одного файла держались на одной
+  [`index.js:1380`](../index.js)), чтобы правки одного файла держались на одной
   тёплой истории.
-- **Гарантию даёт файловый шлюз, а не слот.** `withFileGate` — [`index.js:1364`](../index.js) —
+- **Гарантию даёт файловый шлюз, а не слот.** `withFileGate` — [`index.js:1445`](../index.js) —
   держит блокировку на всё время задания, включая верификацию. Ключ —
-  **канонический путь** (`fileKeyOf`, [`index.js:1338`](../index.js)):
+  **канонический путь** (`fileKeyOf`, [`index.js:1419`](../index.js)):
   относительный путь разрешается от `cwd` корневого агента, на Windows
   приводится к нижнему регистру. Поэтому `a.txt`, `./a.txt` и
   `C:\ws\a.txt` — один и тот же файл с одним шлюзом, хотя слот по хэшу у них
@@ -119,7 +119,7 @@ return run;
   предсказанию. Два одновременных изменения одного файла предсказывали бы от
   одного и того же содержимого, и второе молча стёрло бы первое. Слот по
   литеральной строке этого не гарантирует — только шлюз по каноническому пути.
-- **Fallback тоже под шлюзом** (`executeDirect`, [`index.js:1396`](../index.js)):
+- **Fallback тоже под шлюзом** (`executeDirect`, [`index.js:1477`](../index.js)):
   прямой вызов инструмента больше не обходит очередь и не может выполняться,
   пока по тому же файлу идёт чужой ход.
 - **Разные файлы идут параллельно** — шлюзы независимы, слоты разные.
@@ -146,7 +146,7 @@ return run;
 
 ## Путь вызова
 
-`runJob` — [`index.js:1563`](../index.js):
+`runJob` — [`index.js:1721`](../index.js):
 
 1. `refreshWorkerEnvironment(state, worker)` — если окружение изменилось,
    `ctx.get('workingDirectory').set(child, cwd)` и `info`-лог; сессия та же.
@@ -163,7 +163,7 @@ return run;
 8. `catch`: `failures += 1`, `lastError`, `warn`, `throw`; **рецикла нет** —
    `turnSettled` лишь попадает в сообщение лога.
 
-### `startWorkerJob` — [`index.js:1106`](../index.js)
+### `startWorkerJob` — [`index.js:1187`](../index.js)
 
 - `ctx.subagents.startActivation({ provider, delivery: 'caller', signal, parent, prompt, cwd, agentOptions })`.
   Спецификация **плоская**: `parent`, `prompt`, `cwd` и `agentOptions` лежат
@@ -182,7 +182,7 @@ return run;
 агент — поэтому сессия остаётся в `ctx.agents` и переиспользуется (контракт — в
 [`test/probe.test.mjs`](../test/probe.test.mjs)).
 
-### `continueWorkerJob` — [`index.js:1150`](../index.js)
+### `continueWorkerJob` — [`index.js:1231`](../index.js)
 
 - Свой `observation`/`job` с `finish`/`abort` и таймером; на таймаут —
   `interruptWorker`.
@@ -191,7 +191,7 @@ return run;
 - `signal.addEventListener('abort', onAbort, { once: true })`.
 - Возвращает `{ text, failed, usedTool, turnSettled }`.
 
-### `recycleChild` — [`index.js:1034`](../index.js)
+### `recycleChild` — [`index.js:1115`](../index.js)
 
 Сбрасывает `childId`, `jobs`, `environment`, `observation` **одного слота**,
 увеличивает `state.recycled`, учитывает причину в `state.recycleReasons`,
@@ -224,18 +224,69 @@ delegate-io: replacing the <task> worker <childId> (<reason>)
 
 ## Окружение воркера
 
-`environmentOf(root)` — [`index.js:835`](../index.js) — строка
+`environmentOf(root)` — [`index.js:863`](../index.js) — строка
 `"<sandboxPolicy.mode>\0<cwd>"`.
 
 Воркер фиксировал разрешения и рабочий каталог родителя при создании. Теперь
 рассинхронизация **не** пересоздаёт сессию: `refreshWorkerEnvironment`
-([`index.js:1468`](../index.js)) перепривязывает воркера к текущему `cwd`
-через сервис `workingDirectory` и логирует это. Если перепривязка не удалась —
-`warn`, но сессия сохраняется.
+([`index.js:1639`](../index.js)) перепривязывает воркера к текущему окружению
+и логирует это. Если перепривязка не удалась — `warn`, но сессия сохраняется.
+
+Окружение состоит из двух половин, и перепривязываются **обе**:
+
+1. **Рабочий каталог** — `ctx.get('workingDirectory').set(child, cwd)`.
+2. **Режим песочницы** — `applySandboxModeToWorker`
+   ([`index.js:1583`](../index.js)) дописывает в журнал воркера событие
+   `sandbox/mode` с `source: 'delegation'`.
+
+Почему вторая половина нужна. Механизм делегирования в `dsh-subagent`
+копирует режим родителя на ребёнка **ровно один раз** — при создании сессии
+(его JSDoc так и говорит: «a later parent switch belongs to the parent's
+future, not to this child»). Для одноразового делегата это верно, для
+резидентного воркера — нет: воркер живёт между вызовами и по замыслу переживает
+много переключений режима у родителя. Без до-записи воркер оставался в режиме,
+зафиксированном при создании, — то есть работал под устаревшими разрешениями.
+
+Событие — единственный способ изменить режим сессии (так же поступает
+`setSandboxMode` из `dsh-sandbox-policy`): оно log-only и durable, поэтому
+переживает перезапуск и реплей, а `sandboxPolicy.resolve()` и каждый
+ограниченный вызов читают последнее `sandbox/mode` **своей** сессии, то есть
+эффект наступает со следующего вызова воркера. `source: 'delegation'`
+отличает сид от переключения, сделанного внутри ребёнка.
+
+Событие пишется, **только если режим действительно отличается**: смена одного
+`cwd` не должна добавлять в журнал лишнюю запись. Отказ сессии принять событие
+(отсоединённый журнал, неизвестный режим) не валит делегированный вызов —
+`warn`, и воркер остаётся со своей прежней политикой.
+
+### Перепривязка повторяется, а не пишется в кэш заранее
+
+`applySandboxModeToWorker` возвращает `boolean`: `true` — воркер теперь **точно**
+работает под режимом родителя (проверяется повторным `resolve()` дочерней
+сессии, а не фактом вызова `append`), `false` — запись не удалась или не
+применилась.
+
+`refreshWorkerEnvironment` пишет `worker.environment` **только при `true`**, и
+вызывает перепривязку на **каждом** задании, а не только при расхождении кэша.
+Повторная запись не растит журнал: `applySandboxModeToWorker` выходит раньше,
+если режим уже совпадает.
+
+Раньше кэш обновлялся до записи. Один отказ `append` — и воркер оставался в
+режиме своего рождения до конца жизни, а плагин считал, что переключение
+применилось: повторной попытки не было, потому что расхождения в кэше больше не
+было. Наблюдаемый симптом: `write` работает (его воркер перепривязался), а
+любой `pwsh` не может записать файл — консольный воркер держит `read-only`.
+Диагностика упирается в «нет прав на файлы», хотя права полные: ограничен
+именно процесс воркера.
+
+Зафиксировано в [`test/worker-mode.test.mjs`](../test/worker-mode.test.mjs)
+(6 кейсов, кейс 6 — отказ `append` и повтор на следующем задании) — см. также
+[`decisions.md`](decisions.md#d30-воркер-перепривязывается-и-по-режиму-песочницы)
+и [D32](decisions.md#d32-перепривязка-режима-повторяется-пока-не-применится).
 
 ## Лимит контекста и компакция
 
-`compactWorkerIfOverLimit` — [`index.js:1501`](../index.js) — **единственный**
+`compactWorkerIfOverLimit` — [`index.js:1658`](../index.js) — **единственный**
 триггер замены:
 
 1. `limit = contextLimitOf(task)`; `0` — лимита нет, выходим.
@@ -254,7 +305,7 @@ delegate-io: replacing the <task> worker <childId> (<reason>)
 
 ### Почему `surfaceTokens`
 
-`contextTokensOf` — [`index.js:1442`](../index.js) — читает
+`contextTokensOf` — [`index.js:1523`](../index.js) — читает
 `tokenMeter.measure(session).surfaceTokens`, **не** `contextPressure()`.
 Обоснование — [`decisions.md`](decisions.md#d3-почему-surfacetokens-а-не-contextpressure).
 Коротко: `pressureTokens = input + cacheRead + cacheWrite`, и кэшированный
@@ -266,14 +317,14 @@ delegate-io: replacing the <task> worker <childId> (<reason>)
 поэтому лимит консервативен. Если нужна точность — добавлять компоненты
 сверху, а не менять метрику.
 
-## `liveWorkerAgent` — [`index.js:1411`](../index.js)
+## `liveWorkerAgent` — [`index.js:1492`](../index.js)
 
 Поиск живой сессии двумя путями: `ctx.agents.get(childId)`, затем
 `ctx.agents.list().find(...)`. Ошибка списка логируется и даёт `undefined`.
 
 ## Отключение задачи на лету
 
-`retireIdleWorker(state, task)` — [`index.js:1069`](../index.js). Вызывается из
+`retireIdleWorker(state, task)` — [`index.js:1150`](../index.js). Вызывается из
 клона при `${task}Enabled === false`. Воркер **не** освобождается: сервис
 только пишет `info`-лог, а резидентная сессия дожидается повторного включения
 задачи (и тогда обслуживает вызов с сохранённой историей) или своего лимита
@@ -317,3 +368,6 @@ delegate-io: replacing the <task> worker <childId> (<reason>)
   `test/worker-lifetime.test.mjs`.
 - **Убрали рецикл при `after >= limit`** — лимит перестал быть лимитом.
 - **Поменяли `contextTokensOf`** — см. D3.
+- **Убрали `applySandboxModeToWorker` из `refreshWorkerEnvironment`** —
+  воркер снова начнёт работать под режимом своего создания; маркер —
+  `test/worker-mode.test.mjs` (кейс 1).

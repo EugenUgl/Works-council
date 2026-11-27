@@ -308,6 +308,25 @@ assert.equal(parseThinkReply(undefined), undefined);
 	assert.match(hinted, /this is the point for delegate_think/);
 }
 
+// 8c. The description must name what the model can see. The old text asked it
+//     to notice that "reasoning is the bottleneck" — invisible to an agent
+//     running with `reasoningEffort: off` — and closed with "do not use it for
+//     routine steps", which read as a ban on a long stretch that was really
+//     stuck: fifteen variants of one command, every call succeeding. The stats
+//     behind this case: 1180 telemetry lines and 4 thinker calls across the
+//     session logs, and zero escalation hints on the day the work stalled.
+//     Reverting the text brings back a tool that only invites itself after
+//     formal failures (D31).
+{
+	const h = harness({});
+	const tool = h.globalTools.get('delegate_think');
+	assert.match(tool.description, /A successful call is not proof of progress/);
+	assert.match(tool.description, /three or more times with variations/);
+	assert.ok(!/reasoning is the bottleneck/.test(tool.description), 'an agent with reasoningEffort off cannot observe that condition');
+	assert.match(tool.parameters.properties.question.description, /not the history of how you got here/);
+	assert.match(tool.parameters.properties.evidence.description, /differ only in quoting, paths or formatting/);
+}
+
 // 9. A success resets the count, so the hint is not a permanent nag.
 {
 	const h = harness({ thinkEscalateAfter: 2 });

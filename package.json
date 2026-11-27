@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build:readme": "node scripts/build-readme.mjs",
-    "test": "node test/readme-tabs.test.mjs && node test/schema.test.mjs && node test/prestep.test.mjs && node test/live-enable.test.mjs && node test/result.test.mjs && node test/inspect.test.mjs && node test/think.test.mjs && node test/probe.test.mjs && node test/activation.test.mjs && node test/context-limit.test.mjs && node test/pool.test.mjs && node test/worker-lifetime.test.mjs"
+    "test": "node test/readme-tabs.test.mjs && node test/schema.test.mjs && node test/prestep.test.mjs && node test/live-enable.test.mjs && node test/result.test.mjs && node test/inspect.test.mjs && node test/shell.test.mjs && node test/think.test.mjs && node test/probe.test.mjs && node test/activation.test.mjs && node test/context-limit.test.mjs && node test/pool.test.mjs && node test/worker-lifetime.test.mjs && node test/worker-mode.test.mjs"
   },
   "exports": {
     ".": "./index.js",

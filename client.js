@@ -45,6 +45,7 @@ DSH-плагин, который уводит **чтение файлов, чт�
 | \`read\` | \`read\` | file reader | да |
 | \`web\` | \`web_fetch\`, \`web_search\` | web reader | да |
 | \`write\` | \`write\`, \`edit\` | file writer | да |
+| \`shell\` | \`pwsh\` | shell worker | да |
 | \`think\` | — (глобальный \`delegate_think\`) | thinker | нет |
 | \`think-post\` | — (строка телеметрии в шаг модели) | нет | нет (только вместе с \`think\`) |
 
@@ -57,10 +58,10 @@ DSH-плагин, который уводит **чтение файлов, чт�
 
 - **Клон инструмента** — обёртка с тем же именем и \`parameters\`, зарегистрированная
   на корневом агенте. Отдаёт либо настоящий результат, либо \`{ 'delegate-io': { text } }\`.
-- **Пул воркеров** — на каждый тип задачи: \`read\`, \`web\`, \`write\` — по три
-  сессии, \`think\` — одна. Вызов уходит в свободный слот, поэтому параллельные
-  чтения больше не ждут друг друга. Размер пула — константа кода, а не
-  настройка.
+- **Пул воркеров** — на каждый тип задачи: \`read\`, \`web\`, \`write\` и \`shell\` —
+  по три сессии, \`think\` — одна. Вызов уходит в свободный слот, поэтому
+  параллельные чтения больше не ждут друг друга. Размер пула — константа кода,
+  а не настройка.
 - **Воркер** — резидентная дочерняя сессия внутри пула, с очередью вызовов.
   Запускается лениво: сначала при первом вызове задачи, затем при первом
   вызове конкретного слота.
@@ -97,6 +98,19 @@ DSH-плагин, который уводит **чтение файлов, чт�
 - Воркер заменяется, только когда сессия больше не может работать (лимит
   контекста, пропавшая сессия, незавершившийся ход). \`maxJobsPerWorker\` и
   \`workerIdleMs\` пока не влияют на жизненный цикл — см.
+- **Консольный воркер (\`shell\`) перехватывает \`pwsh\` клоном**, как \`read\` и
+  \`write\`: каждая команда основной сессии выполняется в пуле из трёх сессий, а
+  результат возвращается дословно — код возврата, \`stdout\` и \`stderr\` едут как
+  есть. Платой за это становится диагностика плагина: любой \`pwsh\` в основной
+  сессии уходит в воркер, поэтому факты о самом плагине проверяются файловыми
+  инструментами, \`delegate_io_status\` и журналом сессии. Остаток этапа 1 —
+  инструмент \`delegate_shell\` — зарегистрирован, но из контракта
+  \`delegate_io_status.tools\` выведен; это долг, а не поведение. См.
+  \`docs/decisions.md\` → D29.
+- **У консоли нет верификации.** \`write\`/\`edit\` сверяются с файлом на диске, а
+  у команды аналога нет: результат — это дословный вывод инструмента, а не
+  подтверждённое состояние системы. Границы того, что команде разрешено, задаёт
+  \`sandboxPolicy\`, а не плагин: ни белого, ни чёрного списка команд здесь нет.
 
 ## Лицензия
 
@@ -115,10 +129,12 @@ DSH-плагин, который уводит **чтение файлов, чт�
       read: 'File reading',
       web: 'Web reading',
       write: 'File writing',
+      shell: 'Shell commands',
       think: 'Reasoning',
       readHint: 'read',
       webHint: 'web_fetch and web_search',
       writeHint: 'write and edit',
+      shellHint: 'delegate_shell',
       thinkHint: 'delegate_think',
       thinkHelp: 'Escalated to only when a step is stuck or consequential. The thinker sees only the evidence the main agent supplies and returns a diagnosis with a next step.',
       thinkRounds: 'Clarification rounds',
@@ -174,10 +190,12 @@ DSH-плагин, который уводит **чтение файлов, чт�
       read: 'Чтение файлов',
       web: 'Чтение веб-страниц',
       write: 'Запись файлов',
+      shell: 'Команды в консоли',
       think: 'Рассуждение',
       readHint: 'read',
       webHint: 'web_fetch и web_search',
       writeHint: 'write и edit',
+      shellHint: 'delegate_shell',
       thinkHint: 'delegate_think',
       thinkHelp: 'Вызывается только когда шаг зашёл в тупик или решение дорого стоит. Мыслитель видит лишь те факты, что передал основной агент, и возвращает диагноз со следующим шагом.',
       thinkRounds: 'Раундов уточнения',
@@ -225,8 +243,8 @@ DSH-плагин, который уводит **чтение файлов, чт�
       unsaved: 'Есть несохранённые изменения',
     };
 
-    const TASKS = ['read', 'web', 'write', 'think'];
-    const HINTS = { read: 'readHint', web: 'webHint', write: 'writeHint', think: 'thinkHint' };
+    const TASKS = ['read', 'web', 'write', 'shell', 'think'];
+    const HINTS = { read: 'readHint', web: 'webHint', write: 'writeHint', shell: 'shellHint', think: 'thinkHint' };
 
     /** Settings namespace: the Host plugin's exported `name`. */
     const NAMESPACE = 'delegate-io';
@@ -264,6 +282,10 @@ DSH-плагин, который уводит **чтение файлов, чт�
     // to replace.
     DEFAULTS.thinkEnabled = false;
     DEFAULTS.thinkReasoningEffort = 'high';
+    // The shell worker is opt-in on purpose: while `pwsh` is still the main
+    // agent's own tool (stage 1 of D29), the delegate must not appear in every
+    // session by itself. The Host schema has the same default.
+    DEFAULTS.shellEnabled = false;
 
     /** Copy the Host form value into a flat draft. */
     function draftOf(value) {

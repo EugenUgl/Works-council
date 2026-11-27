@@ -23,6 +23,11 @@
         writeModel: ''
         writeReasoningEffort: ''
         writeMaxContextTokens: 0
+        shellEnabled: false
+        shellProvider: ''
+        shellModel: ''
+        shellReasoningEffort: ''
+        shellMaxContextTokens: 0
         thinkEnabled: false
         thinkProvider: ''
         thinkModel: ''
