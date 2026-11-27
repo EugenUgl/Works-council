@@ -327,6 +327,39 @@ assert.equal(parseThinkReply(undefined), undefined);
 	assert.match(tool.parameters.properties.evidence.description, /differ only in quoting, paths or formatting/);
 }
 
+// 8d. Three repeats are the cap, and calling the thinker clears it (D33).
+//     The failure budgets are blind here: eight identical `git add` runs in one
+//     live session failed nothing, climbed to 15 repeats in the visible
+//     telemetry, and never escalated. The third repeat is tolerated; the next
+//     result must say it is time to call the thinker. A thinker call ends the
+//     streak, so the counter starts from zero again.
+{
+	const h = harness({ thinkEnabled: true, thinkEscalateAfter: 2 });
+	const shadow = h.rootTools.get('read');
+	const exec = { agent: h.root, signal: new AbortController().signal };
+	const text = async () => (await shadow.execute({ file_path: 'same.txt' }, exec))['delegate-io'].text;
+
+	h.script.push({ toolResult: 'nothing new' }, { toolResult: 'nothing new' }, { toolResult: 'nothing new' });
+	assert.ok(!(await text()).includes('repeated'), 'the first call is not a repeat');
+	assert.ok(!(await text()).includes('repeated'), 'one repeat is not enough');
+	assert.ok(!(await text()).includes('repeated'), 'two repeats are still tolerated');
+
+	h.script.push({ toolResult: 'nothing new' });
+	const hinted = await text();
+	assert.match(hinted, /the same call has been repeated 3 times this turn/, 'the third repeat is the cap');
+
+	// One hint per streak: the condition stays true, the nag does not.
+	h.script.push({ toolResult: 'nothing new' });
+	assert.ok(!(await text()).includes('repeated'), 'the hint is not repeated on every later call');
+
+	// The escalation that was asked for resets the streak.
+	h.script.push({ answer: decision('stop repeating', 'change approach') });
+	await call(h, 'delegate_think', { question: 'q', evidence: 'e' });
+
+	h.script.push({ toolResult: 'nothing new' });
+	assert.ok(!(await text()).includes('repeated'), 'a thinker call clears the repeat counter');
+}
+
 // 9. A success resets the count, so the hint is not a permanent nag.
 {
 	const h = harness({ thinkEscalateAfter: 2 });
@@ -337,7 +370,7 @@ assert.equal(parseThinkReply(undefined), undefined);
 	assert.equal(ok['delegate-io'].text, 'a real answer', 'a delegated success is returned whole');
 }
 
-// 10. A zero threshold switches the hint off entirely, on both triggers.
+// 10. A zero threshold switches the hint off entirely, on all three triggers.
 {
 	const h = harness({ escalateDelegation: true, thinkEnabled: true, thinkEscalateAfter: 0 });
 	const shadow = h.rootTools.get('read');

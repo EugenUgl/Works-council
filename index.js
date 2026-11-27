@@ -60,6 +60,19 @@ const BUDGET_HEAD_SHARE = 0.6;
  */
 const THINKER_ATTEMPT_BUDGET = 3;
 
+/**
+ * Identical calls allowed in one turn before the result demands the thinker.
+ *
+ * The two budgets above and below count failures, and a stuck step often has
+ * none: the same command run again and again, every run a "success" that
+ * returns the same nothing. A live session spent eight calls re-running
+ * `git add` with the repeat counter climbing to 15 in every step and never
+ * escalated — the count was reported, nothing acted on it. Three is the cap
+ * the project settled on: the third repeat is tolerated, the next result says
+ * it is time to call the thinker (D33).
+ */
+const THINKER_REPEAT_BUDGET = 3;
+
 /** Longest full text handed to the worker for a summary pass. */
 const SUMMARY_INPUT_MAX = 80000;
 
@@ -1888,7 +1901,8 @@ export function apply(ctx, config) {
 		if (thinkEscalateAfter() === 0) return value;
 		const sameTool = count >= thinkEscalateAfter();
 		const overall = overallFailureHint(state);
-		if (sameTool !== true && overall === '') return value;
+		const repeatHint = repeatHintReason(state);
+		if (sameTool !== true && overall === '' && repeatHint === '') return value;
 		if (value === null || typeof value !== 'object') return value;
 		// The renderer belongs to the tool, and several real tools dereference
 		// `args.file_path` in it (`read` does through `parseReadArgs`, `write`
@@ -1912,9 +1926,39 @@ export function apply(ctx, config) {
 			.join('');
 		if (body === '') return value;
 		const reason =
-			sameTool === true ? `"${toolName}" has failed ${count} times in a row` : overall;
+			sameTool === true
+				? `"${toolName}" has failed ${count} times in a row`
+				: overall !== ''
+					? overall
+					: repeatHint;
+		if (repeatHint !== '' && state?.turn !== undefined) {
+			// One hint per streak: without this flag the condition stays true on
+			// every following call and the result nags until the turn ends. The
+			// streak is broken by the thinker call, which resets the counter.
+			state.turn.repeatHinted = true;
+		}
 		if (state !== undefined) state.escalated += 1;
 		return { 'delegate-io': { text: `${body}${escalateHint(reason)}` } };
+	}
+
+	/**
+	 * The "you are repeating yourself" reason, or an empty string.
+	 *
+	 * Counts identical calls the turn's telemetry has already recorded, so a
+	 * stuck step is caught even when nothing failed: repeated runs of one
+	 * command return the same nothing and never touch `failuresByTool`. The cap
+	 * is `THINKER_REPEAT_BUDGET` (D33); calling the thinker resets the counter,
+	 * so the next streak is measured from zero.
+	 *
+	 * @param state - the root agent's delegation state, or undefined.
+	 * @returns The reason text, or an empty string when the cap is not reached
+	 *   or the hint for this streak has already been given.
+	 */
+	function repeatHintReason(state) {
+		const turn = state?.turn;
+		if (turn === undefined || turn.repeatHinted === true) return '';
+		if (turn.repeats < THINKER_REPEAT_BUDGET) return '';
+		return `the same call has been repeated ${turn.repeats} times this turn without a new result`;
 	}
 
 	/**
@@ -2230,6 +2274,16 @@ export function apply(ctx, config) {
 			if (state === undefined) throw new Error('delegate-io: delegate_think is available to the main agent only');
 			if (routeFor('think').enabled !== true) throw new Error('delegate-io: the thinking worker is switched off');
 			state.thought += 1;
+			// The escalation asked for is the escalation performed: the repeat
+			// streak that produced the hint is over, so the counter restarts and
+			// the next three identical calls are measured from zero (D33). The
+			// reset happens before the dispatch, because the decision has been
+			// taken even if the thinker fails or asks a question.
+			if (state.turn !== undefined) {
+				state.turn.repeats = 0;
+				state.turn.repeatHinted = false;
+				state.turn.lastKey = '';
+			}
 			const { text } = await dispatch(state, 'think', 'delegate_think', args, exec, undefined, {
 				capture: 'answer',
 				prompt: thinkPrompt(args),
