@@ -1160,14 +1160,57 @@ export function apply(ctx, config) {
 	async function withTimeout(work, signal) {
 		let timer;
 		const timeout = new Promise((_resolve, reject) => {
-			timer = setTimeout(() => reject(new Error('delegate-io: the worker did not answer in time')), timeoutMs());
+			timer = setTimeout(() => {
+				const error = new Error(
+					`delegate-io: the worker did not answer within ${timeoutMs()} ms; ` +
+						'a long command needs a larger requestTimeoutMs',
+				);
+				// Never re-run this call in the main session: the command may already
+				// have executed (a build, a deploy, a migration) and a second run
+				// doubles its side effects. Same rule as a verification error (D7).
+				error.delegateIoNoFallback = true;
+				reject(error);
+			}, timeoutMs());
 		});
 		try {
 			return await Promise.race([work, timeout]);
 		} finally {
 			clearTimeout(timer);
-			if (signal?.aborted) throw new Error('delegate-io: the delegated call was cancelled');
+			if (signal?.aborted) {
+				const error = new Error('delegate-io: the delegated call was cancelled');
+				error.delegateIoNoFallback = true;
+				throw error;
+			}
 		}
+	}
+
+	/**
+	 * Turn whatever the runtime rejected with into an Error that says what happened.
+	 *
+	 * The subagent runtime rejects plain objects on abort (`{ kind: 'aborted',
+	 * reason: … }`), and passing one through surfaced to the model as
+	 * `Error: [object Object]` — no task, no tool, no cause, nothing to act on.
+	 * Rule 5 of the project: a failure must carry context.
+	 *
+	 * @param error - the caught value, of any shape.
+	 * @param task - the task whose worker was called.
+	 * @param toolName - the tool that was being delegated.
+	 * @returns {Error} The same Error, or a new one describing the failure.
+	 */
+	function delegateFailure(error, task, toolName) {
+		if (error instanceof Error) return error;
+		let detail;
+		try {
+			detail = JSON.stringify(error);
+		} catch {
+			detail = String(error);
+		}
+		const failure = new Error(`delegate-io: the ${task} worker failed the ${toolName} call: ${detail}`);
+		failure.cause = error;
+		// An aborted worker turn is not evidence that the tool did nothing: the
+		// command may have been running when the turn was cut. Do not repeat it.
+		if (error?.kind === 'aborted' || error?.reason !== undefined) failure.delegateIoNoFallback = true;
+		return failure;
 	}
 
 	/** Child session id -> { state, worker } for the turn observer. */
@@ -1295,6 +1338,11 @@ export function apply(ctx, config) {
 			});
 			worker.childId = activation.childId;
 			worker.environment = environmentOf(root);
+			// The delegation seed gives the new child the parent's current mode,
+			// so that is what the plugin is entitled to believe until a re-pin says
+			// otherwise.
+			worker.pinnedMode = parentSandboxMode(root);
+			worker.pinFailures = 0;
 			workersByChild.set(activation.childId, { state, worker });
 			await withTimeout(activation.result, signal);
 			// The activation settled, so this first turn is over: later calls may
@@ -1398,6 +1446,15 @@ export function apply(ctx, config) {
 					jobs: 0,
 					lastJobAt: 0,
 					environment: '',
+					// The mode we last put onto the child's log. The child's own
+					// `sandbox/mode` is not reliable to read back: in the deployed
+					// Host `sandboxPolicy.resolve({ session: child.session })` returns
+					// no mode for a delegated session, so the drift check that relied
+					// on it saw nothing and the replacement never fired (D36). This
+					// field is the plugin's own belief and does not depend on the
+					// child answering.
+					pinnedMode: '',
+					pinFailures: 0,
 					contextTokens: 0,
 					chain: Promise.resolve(),
 					pending: 0,
@@ -1735,6 +1792,12 @@ export function apply(ctx, config) {
 		} catch {
 			childMode = '';
 		}
+		// The child's log is the better witness, but it is not always answerable:
+		// the deployed Host returns no mode for a delegated session, which left
+		// every check comparing `''` and reporting "in sync" (D36). Fall back to
+		// what the plugin itself last applied — that belief is exactly what the
+		// replacement rule needs.
+		if (childMode === '') childMode = worker.pinnedMode ?? '';
 		return { parentMode, childMode, inSync: parentMode === '' || childMode === '' || parentMode === childMode };
 	}
 
@@ -1778,10 +1841,12 @@ export function apply(ctx, config) {
 		// because only the shell worker kept the stale mode (D32). The append is
 		// idempotent: it returns early when the child already runs under the
 		// parent's mode, so an unchanged environment still grows no log.
-		const pinned = applySandboxModeToWorker(child, parentSandboxMode(state.agent), worker.task);
+		const parentMode = parentSandboxMode(state.agent);
+		const pinned = applySandboxModeToWorker(child, parentMode, worker.task);
 		const previous = worker.environment;
 		if (pinned === true) {
 			worker.environment = environment;
+			worker.pinnedMode = parentMode;
 			worker.pinFailures = 0;
 		} else {
 			// Not silent: a worker under the wrong sandbox fails every write while
@@ -2251,13 +2316,19 @@ export function apply(ctx, config) {
 						// that its retries are not converging even when this call worked.
 						return hintResult({ 'delegate-io': { text } }, shadow, toolName, 0, state, args);
 					} catch (error) {
-						if (fallbackToDirect() !== true) throw error;
+						const failure = delegateFailure(error, task, toolName);
+						state.lastError = String(failure.message ?? failure);
+						// A timeout, a cancellation or an aborted turn must not be re-run
+						// in the main session: the command may already have executed and a
+						// second run doubles its side effects (D36). The caller gets the
+						// failure itself, in words, instead of a silent re-execution.
+						if (failure.delegateIoNoFallback === true) throw failure;
+						if (fallbackToDirect() !== true) throw failure;
 						// A failed write verification is already repaired by the
 						// authoritative tool; re-running an edit here could apply it twice.
-						if (error?.delegateIoVerification === true) throw error;
-						ctx.logger?.warn?.('delegate-io: %s delegation failed, running the tool directly: %o', toolName, error);
+						if (failure?.delegateIoVerification === true) throw failure;
+						ctx.logger?.warn?.('delegate-io: %s delegation failed, running the tool directly: %o', toolName, failure);
 						state.fallbacks += 1;
-						state.lastError = String(error?.message ?? error);
 						const count = noteOutcome(state, toolName, true);
 						noteTurnCall(state, toolName, args, true, Date.now());
 						const direct = await executeDirect(state, task, args, exec, real);

@@ -230,9 +230,10 @@ function call(shadow, root, args) {
 	assert.equal(h.log.compacts, 0, 'no limit configured, so nothing compacts');
 }
 
-// 6. A first turn that never settles fails the call (the fallback runs the tool
-//    directly), but it does NOT replace the worker: a spent context limit is
-//    the only replacement trigger. The stuck turn is reported, not acted on.
+// 6. A first turn that never settles fails the call loudly (D36), and it is
+//    NOT re-run directly: the command may already have executed, and a second
+//    run doubles its side effects. It also does not replace the worker: a spent
+//    context limit is the only replacement trigger for that.
 {
 	// The timeout is plugin config, not a harness option: at the shipped 15
 	// minute default this case would hang the suite, so it is pinned to 50 ms.
@@ -240,14 +241,15 @@ function call(shadow, root, args) {
 	const h = harness(config, { silentWorker: true });
 	const read = h.rootTools.get('read');
 	const started = Date.now();
-	// The fallback answers directly, so the step still succeeds.
-	assert.deepEqual(await call(read, h.root, { file_path: 'a.txt' }), { text: 'direct:a.txt' });
+	// The caller gets the failure in words — not a silent direct re-execution.
+	await assert.rejects(call(read, h.root, { file_path: 'a.txt' }), /did not answer within 50 ms/);
 	assert.ok(Date.now() - started < 5000, 'the call ends on the configured timeout, not the default');
 	assert.equal(h.log.drains.length, 0, 'an unsettled turn does not replace the worker');
 	const status = h.globalTools.get('delegate_io_status');
 	const report = await status.execute({}, { agent: h.root, signal: new AbortController().signal });
 	const view = report?.agents?.[0];
-	assert.equal(view.fallbacks, 1, 'the failed delegation fell back to the direct tool');
+	assert.equal(view.fallbacks, 0, 'a timeout is reported, never re-run in the main session');
+	assert.match(String(view.lastError), /did not answer within 50 ms/, 'the reported error names the timeout and its budget');
 	assert.equal(view.recycled, 0, 'no worker was replaced for a failed turn');
 }
 

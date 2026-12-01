@@ -75,6 +75,13 @@ function harness(config, options = {}) {
 					// The root's mode is the switchable one; any other session folds
 					// its own `sandbox/mode` events, exactly like dsh-sandbox-policy.
 					resolve: ({ session } = {}) => {
+						// The deployed Host answers with no mode for a delegated
+						// session; `blindChildResolve` reproduces that, because the
+						// drift check must not depend on the child answering (D36).
+						if (session !== undefined && session !== root.session && options.blindChildResolve === true) {
+							return { mode: '' };
+						}
+						if (session === root.session) return { mode: policy.mode };
 						const events = session === undefined ? undefined : childModes.get(session.id);
 						return { mode: events?.at(-1)?.mode ?? policy.mode };
 					},
@@ -306,6 +313,41 @@ function call(shadow, root, args) {
 		'danger-full-access',
 		'the new worker is born under the parent mode, without needing the append',
 	);
+}
+
+// 8. The drift check must not depend on the child answering (D36).
+//
+//    The deployed Host returns no mode for a delegated session, so every
+//    comparison was `''` against the parent and reported "in sync": the
+//    replacement rule was inert in production while its tests passed, because
+//    the stub answered for any session. Here the stub is blind for children,
+//    exactly like the Host, and the worker is still replaced after two refusals
+//    — the plugin's own `pinnedMode` is the witness.
+{
+	const h = harness({ readEnabled: true }, { mode: 'read-only', blindChildResolve: true });
+	const read = h.rootTools.get('read');
+	await call(read, h.root, { file_path: 'a.txt' });
+
+	const status = h.globalTools.get('delegate_io_status');
+	const before = await status.execute({}, { agent: h.root, signal: new AbortController().signal });
+	const shellish = before.agents[0].workers.find((worker) => worker.task === 'read' && worker.childId !== null);
+	assert.equal(shellish.sandboxInSync, true, 'a fresh worker matches the parent it was born under');
+	assert.equal(shellish.sandboxMode, 'read-only', 'the mode is known even though the child answers nothing');
+
+	h.liveAgents.get('child-1').session.append = () => {
+		throw new Error('log detached');
+	};
+	h.policy.mode = 'danger-full-access';
+
+	await call(read, h.root, { file_path: 'b.txt' });
+	const drifted = await status.execute({}, { agent: h.root, signal: new AbortController().signal });
+	const row = drifted.agents[0].workers.find((worker) => worker.task === 'read' && worker.childId !== null);
+	assert.equal(row.sandboxInSync, false, 'the drift is visible without asking the child');
+	assert.equal(row.sandboxMode, 'read-only', 'the stale mode is named');
+	assert.equal(row.parentSandboxMode, 'danger-full-access', 'and so is the parent mode');
+
+	await call(read, h.root, { file_path: 'c.txt' });
+	assert.equal(h.log.activations, 2, 'the second refusal replaces the worker even with a blind child');
 }
 
 console.log('delegate-io: worker sandbox mode propagation checks passed');
