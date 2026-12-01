@@ -73,6 +73,20 @@ const THINKER_ATTEMPT_BUDGET = 3;
  */
 const THINKER_REPEAT_BUDGET = 3;
 
+/**
+ * Identical results allowed in one turn before the result demands the thinker.
+ *
+ * The repeat budget counts identical *arguments*, and that is blind to the
+ * other shape of a stuck step: different commands that all return the same
+ * thing. A live session ran `git add`, `Set-Content` in the temp directory and
+ * a copy into the profile — three different probes, three different argument
+ * lists, one and the same verdict ("permission denied") — and every step looked
+ * like new evidence. Nothing in the counters said the conclusion had stopped
+ * moving. This budget measures the result instead: three consecutive calls
+ * whose rendered output is unchanged, and the next result says so (D34).
+ */
+const THINKER_NO_PROGRESS_BUDGET = 3;
+
 /** Longest full text handed to the worker for a summary pass. */
 const SUMMARY_INPUT_MAX = 80000;
 
@@ -286,7 +300,63 @@ function telemetryText(args) {
  * @param {number} now The clock reading for the new turn.
  */
 function resetTurn(state, now) {
-	state.turn = { startedAt: now, steps: 0, calls: 0, failures: 0, repeats: 0, lastKey: '', lastResultAt: 0 };
+	state.turn = {
+		startedAt: now,
+		steps: 0,
+		calls: 0,
+		failures: 0,
+		repeats: 0,
+		lastKey: '',
+		lastResultAt: 0,
+		// First: `repeats` counts identical arguments, `sameResult` counts
+		// identical results across different arguments, `lastFingerprint` is what
+		// that count is measured against. Both streaks are broken by a thinker
+		// call, and both hints are given once per streak.
+		sameResult: 0,
+		lastFingerprint: '',
+		repeatHinted: false,
+		progressHinted: false,
+	};
+}
+
+/**
+ * Fingerprint one delegated result so an unchanged output is detectable.
+ *
+ * A hash rather than the text itself: the turn state lives for the whole
+ * session and must not accumulate copies of every file it read. The length is
+ * mixed in to make a collision between two short results unlikely.
+ *
+ * @param {unknown} text The result text the caller receives.
+ * @returns {string} A stable fingerprint, or an empty string for nothing to compare.
+ */
+function fingerprintOf(text) {
+	if (typeof text !== 'string' || text === '') return '';
+	let hash = 5381;
+	for (let index = 0; index < text.length; index += 1) {
+		hash = ((hash << 5) + hash + text.charCodeAt(index)) >>> 0;
+	}
+	return `${hash}:${text.length}`;
+}
+
+/**
+ * Record what one delegated call returned, to notice a step that stops moving.
+ *
+ * The call counts as "no new fact" when its result text is exactly what the
+ * previous call returned, whatever command produced it. That is the signal the
+ * failure and repeat budgets cannot see: eight attempts with three different
+ * tools, every one of them returning the same verdict, look like eight steps of
+ * research from the counters' point of view.
+ *
+ * @param {any} state Root-agent state.
+ * @param {unknown} text The result text handed to the caller.
+ */
+function noteProgress(state, text) {
+	const turn = state?.turn;
+	if (turn === undefined) return;
+	const fingerprint = fingerprintOf(text);
+	if (fingerprint !== '' && fingerprint === turn.lastFingerprint) turn.sameResult += 1;
+	else turn.sameResult = 0;
+	turn.lastFingerprint = fingerprint;
 }
 
 /**
@@ -1902,7 +1972,8 @@ export function apply(ctx, config) {
 		const sameTool = count >= thinkEscalateAfter();
 		const overall = overallFailureHint(state);
 		const repeatHint = repeatHintReason(state);
-		if (sameTool !== true && overall === '' && repeatHint === '') return value;
+		const progressHint = progressHintReason(state);
+		if (sameTool !== true && overall === '' && repeatHint === '' && progressHint === '') return value;
 		if (value === null || typeof value !== 'object') return value;
 		// The renderer belongs to the tool, and several real tools dereference
 		// `args.file_path` in it (`read` does through `parseReadArgs`, `write`
@@ -1930,13 +2001,16 @@ export function apply(ctx, config) {
 				? `"${toolName}" has failed ${count} times in a row`
 				: overall !== ''
 					? overall
-					: repeatHint;
+					: repeatHint !== ''
+						? repeatHint
+						: progressHint;
 		if (repeatHint !== '' && state?.turn !== undefined) {
 			// One hint per streak: without this flag the condition stays true on
 			// every following call and the result nags until the turn ends. The
 			// streak is broken by the thinker call, which resets the counter.
 			state.turn.repeatHinted = true;
 		}
+		if (progressHint !== '' && state?.turn !== undefined) state.turn.progressHinted = true;
 		if (state !== undefined) state.escalated += 1;
 		return { 'delegate-io': { text: `${body}${escalateHint(reason)}` } };
 	}
@@ -1959,6 +2033,32 @@ export function apply(ctx, config) {
 		if (turn === undefined || turn.repeatHinted === true) return '';
 		if (turn.repeats < THINKER_REPEAT_BUDGET) return '';
 		return `the same call has been repeated ${turn.repeats} times this turn without a new result`;
+	}
+
+	/**
+	 * The "nothing new is coming back" reason, or an empty string.
+	 *
+	 * Different commands, same answer: the probe changes, the verdict does not.
+	 * Neither the failure budgets (nothing failed) nor the repeat budget (the
+	 * arguments differ) can see it, yet it is the clearest sign that the frame
+	 * itself is wrong — the one thing a thinker is for. Cap is
+	 * `THINKER_NO_PROGRESS_BUDGET` (D34); a thinker call resets the streak.
+	 *
+	 * @param state - the root agent's delegation state, or undefined.
+	 * @returns The reason text, or an empty string when the cap is not reached
+	 *   or the hint for this streak has already been given.
+	 */
+	function progressHintReason(state) {
+		const turn = state?.turn;
+		if (turn === undefined || turn.progressHinted === true) return '';
+		// `>=` on a missing counter would read as "not yet enough", but `<` on
+		// `undefined` is false: a state built before this trigger existed would
+		// fire the hint on the very first call. The counter is therefore checked
+		// from the safe side.
+		const sameResult = Number.isFinite(turn.sameResult) ? turn.sameResult : 0;
+		if (sameResult < THINKER_NO_PROGRESS_BUDGET) return '';
+		const calls = sameResult + 1;
+		return `the last ${calls} calls returned the same result — the probe changed, the answer did not`;
 	}
 
 	/**
@@ -2080,6 +2180,10 @@ export function apply(ctx, config) {
 						state.failures = 0;
 						noteOutcome(state, toolName, false);
 						noteTurnCall(state, toolName, args, false, Date.now());
+						// What the caller receives is the text, so that is what the
+						// no-progress streak is measured against: the same answer to a
+						// different probe is the signal, not the same arguments.
+						noteProgress(state, text);
 						// The hint still rides a successful result: the model has to hear
 						// that its retries are not converging even when this call worked.
 						return hintResult({ 'delegate-io': { text } }, shadow, toolName, 0, state, args);
@@ -2143,7 +2247,19 @@ export function apply(ctx, config) {
 			thinkEnabled: false,
 			// Per-turn telemetry for the post-step summary. It is reset on the user's
 			// message and never consulted to make a decision (D26): only to report.
-			turn: { startedAt: 0, steps: 0, calls: 0, failures: 0, repeats: 0, lastKey: '', lastResultAt: 0 },
+			turn: {
+				startedAt: 0,
+				steps: 0,
+				calls: 0,
+				failures: 0,
+				repeats: 0,
+				lastKey: '',
+				lastResultAt: 0,
+				sameResult: 0,
+				lastFingerprint: '',
+				repeatHinted: false,
+				progressHinted: false,
+			},
 			lastError: null,
 		};
 		roots.set(agent.id, state);
@@ -2282,6 +2398,9 @@ export function apply(ctx, config) {
 			if (state.turn !== undefined) {
 				state.turn.repeats = 0;
 				state.turn.repeatHinted = false;
+				state.turn.sameResult = 0;
+				state.turn.lastFingerprint = '';
+				state.turn.progressHinted = false;
 				state.turn.lastKey = '';
 			}
 			const { text } = await dispatch(state, 'think', 'delegate_think', args, exec, undefined, {

@@ -360,6 +360,38 @@ assert.equal(parseThinkReply(undefined), undefined);
 	assert.ok(!(await text()).includes('repeated'), 'a thinker call clears the repeat counter');
 }
 
+// 8e. Different probes, one answer: the "no new fact" trigger (D34).
+//     The repeat budget counts identical arguments, so it is blind to the shape
+//     that actually stalled a live session — `git add`, `Set-Content` in the
+//     temp directory and a copy into the profile, three different argument
+//     lists, one and the same verdict. Nothing failed and nothing repeated, yet
+//     the conclusion had stopped moving. Three calls returning the same result
+//     must escalate; a thinker call ends the streak.
+{
+	const h = harness({ thinkEnabled: true });
+	const shadow = h.rootTools.get('read');
+	const exec = { agent: h.root, signal: new AbortController().signal };
+	/** One call with a fresh argument list, scripted to return the same text. */
+	const probe = async (path) => {
+		h.script.push({ toolResult: 'permission denied' });
+		const result = await shadow.execute({ file_path: path }, exec);
+		return result['delegate-io'].text;
+	};
+
+	assert.ok(!(await probe('a.txt')).includes('same result'), 'the first result has nothing to compare with');
+	assert.ok(!(await probe('b.txt')).includes('same result'), 'one repeat of the answer is tolerated');
+	assert.ok(!(await probe('c.txt')).includes('same result'), 'two are still tolerated');
+
+	const hinted = await probe('d.txt');
+	assert.match(hinted, /returned the same result — the probe changed, the answer did not/, 'a different probe with the same answer is the signal');
+
+	// One hint per streak, then the escalation resets it.
+	assert.ok(!(await probe('e.txt')).includes('same result'), 'the hint is not repeated on every later call');
+	h.script.push({ answer: decision('the frame is wrong', 'question the assumption') });
+	await call(h, 'delegate_think', { question: 'q', evidence: 'e' });
+	assert.ok(!(await probe('f.txt')).includes('same result'), 'a thinker call clears the no-progress streak');
+}
+
 // 9. A success resets the count, so the hint is not a permanent nag.
 {
 	const h = harness({ thinkEscalateAfter: 2 });
