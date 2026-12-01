@@ -1700,6 +1700,45 @@ export function apply(ctx, config) {
 	}
 
 	/**
+	 * How many failed re-pins it takes before the worker is replaced.
+	 *
+	 * Rewriting the mode is best effort: a detached or busy log refuses the
+	 * append, and a worker left under the wrong sandbox is worse than a cold
+	 * start — every command of the console worker fails to write while the
+	 * plugin reports nothing. A fresh session is seeded with the parent's mode
+	 * at creation, so replacing it is the guaranteed repair, not another hope.
+	 * Two attempts, because one refusal is usually transient (D35).
+	 */
+	const MAX_SANDBOX_PIN_FAILURES = 2;
+
+	/**
+	 * The worker's sandbox mode against the parent's, read from the live logs.
+	 *
+	 * @param state - the root agent's delegation state.
+	 * @param worker - the task's worker record.
+	 * @returns {{ parentMode: string, childMode: string, inSync: boolean }} The
+	 *   two modes; `inSync` is true when either is unknown, because an unknown
+	 *   mode is not evidence of a mismatch.
+	 */
+	function sandboxModes(state, worker) {
+		const policy = ctx.get('sandboxPolicy');
+		const child = worker.childId === undefined ? undefined : liveWorkerAgent(worker.childId);
+		let parentMode = '';
+		let childMode = '';
+		try {
+			parentMode = policy?.resolve?.({ session: state.agent.session })?.mode ?? '';
+		} catch {
+			parentMode = '';
+		}
+		try {
+			childMode = child === undefined ? '' : policy?.resolve?.({ session: child.session })?.mode ?? '';
+		} catch {
+			childMode = '';
+		}
+		return { parentMode, childMode, inSync: parentMode === '' || childMode === '' || parentMode === childMode };
+	}
+
+	/**
 	 * Re-pin a resident worker to the parent's current permission scope.
 	 *
 	 * A worker session is created under the parent's sandbox mode and working
@@ -1741,7 +1780,31 @@ export function apply(ctx, config) {
 		// parent's mode, so an unchanged environment still grows no log.
 		const pinned = applySandboxModeToWorker(child, parentSandboxMode(state.agent), worker.task);
 		const previous = worker.environment;
-		if (pinned === true) worker.environment = environment;
+		if (pinned === true) {
+			worker.environment = environment;
+			worker.pinFailures = 0;
+		} else {
+			// Not silent: a worker under the wrong sandbox fails every write while
+			// the caller sees only "permission denied", which reads like a broken
+			// filesystem. Name the mismatch, and replace the worker once the
+			// rewrite has failed twice — a fresh session is born correct (D35).
+			const modes = sandboxModes(state, worker);
+			if (modes.inSync !== true) {
+				worker.pinFailures = (worker.pinFailures ?? 0) + 1;
+				ctx.logger?.warn?.(
+					'delegate-io: the %s worker runs under sandbox mode %s while the parent is %s (re-pin attempt %d)',
+					worker.task,
+					modes.childMode,
+					modes.parentMode,
+					worker.pinFailures,
+				);
+				if (worker.pinFailures >= MAX_SANDBOX_PIN_FAILURES) {
+					worker.pinFailures = 0;
+					recycleChild(state, worker, `sandbox mode could not be applied (${modes.childMode} != ${modes.parentMode})`);
+					return;
+				}
+			}
+		}
 		if (previous === environment) return;
 		try {
 			ctx.get('workingDirectory')?.set?.(child, state.agent.session?.header?.cwd ?? '');
@@ -2548,15 +2611,23 @@ export function apply(ctx, config) {
 					recycled: state.recycled,
 					recycleReasons: Object.fromEntries(state.recycleReasons),
 					lastError: state.lastError,
-					workers: allWorkers(state).map((worker) => ({
-						task: worker.task,
-						slot: worker.slot,
-						childId: worker.childId ?? null,
-						jobs: worker.jobs,
-						lastJobAt: worker.lastJobAt,
-						contextTokens: worker.contextTokens,
-						maxContextTokens: contextLimitOf(worker.task),
-					})),
+					workers: allWorkers(state).map((worker) => {
+						const modes = sandboxModes(state, worker);
+						return {
+							task: worker.task,
+							slot: worker.slot,
+							childId: worker.childId ?? null,
+							jobs: worker.jobs,
+							lastJobAt: worker.lastJobAt,
+							contextTokens: worker.contextTokens,
+							maxContextTokens: contextLimitOf(worker.task),
+							// Read from both logs, so "the console cannot write" is answerable
+							// as a fact instead of a guess about the filesystem (D35).
+							sandboxMode: modes.childMode,
+							parentSandboxMode: modes.parentMode,
+							sandboxInSync: modes.inSync,
+						};
+					}),
 				})),
 				routes: Object.fromEntries(TASK_KEYS.map((task) => [task, routeFor(task)])),
 				settings: (() => {

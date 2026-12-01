@@ -273,4 +273,39 @@ function call(shadow, root, args) {
 	);
 }
 
+// 7. A mode that cannot be written onto the log replaces the worker (D35).
+//
+//    Best-effort append is not enough when it fails for good: the worker then
+//    serves every later call under the sandbox it was born with, and the only
+//    visible symptom is "permission denied" on every command — indistinguishable
+//    from a broken filesystem. A fresh session is seeded with the parent's mode
+//    at creation, so replacing is the guaranteed repair. Two refusals, then
+//    replacement; the next call runs in a worker born under the right mode.
+{
+	const h = harness({ readEnabled: true }, { mode: 'read-only' });
+	const read = h.rootTools.get('read');
+	await call(read, h.root, { file_path: 'a.txt' });
+	assert.equal(h.childModes.get('child-1').at(-1).mode, 'read-only');
+
+	h.liveAgents.get('child-1').session.append = () => {
+		throw new Error('log detached');
+	};
+	h.policy.mode = 'danger-full-access';
+
+	// First attempt: warned, not yet replaced.
+	await call(read, h.root, { file_path: 'b.txt' });
+	assert.equal(h.log.activations, 1, 'one refusal is not enough to throw the history away');
+	assert.equal(h.childModes.get('child-1').at(-1).mode, 'read-only');
+
+	// Second attempt: the worker is replaced instead of serving under `read-only`.
+	await call(read, h.root, { file_path: 'c.txt' });
+	assert.equal(h.log.activations, 2, 'the second refusal starts a fresh session');
+	assert.deepEqual(h.log.drains, ['child-1'], 'the stale session is released');
+	assert.equal(
+		h.childModes.get('child-2').at(-1).mode,
+		'danger-full-access',
+		'the new worker is born under the parent mode, without needing the append',
+	);
+}
+
 console.log('delegate-io: worker sandbox mode propagation checks passed');
